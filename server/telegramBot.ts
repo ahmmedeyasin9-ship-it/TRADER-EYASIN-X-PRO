@@ -1,0 +1,3982 @@
+import crypto from 'node:crypto';
+import {
+  adminActivateMembership,
+  adminChangePlan,
+  adminExtendMembership,
+  adminListPaymentRecords,
+  adminRejectPayment,
+  adminSearchUsers,
+  adminSuspendMembership,
+  BOT_EMOJI_SLOTS,
+  createPaymentRequest,
+  deleteBotCustomEmoji,
+  deleteSignalChannel,
+  FREE_DAILY_LIMITS,
+  getBotCustomEmojis,
+  getBotSetting,
+  getPlatformSummary,
+  getScannerConfig,
+  getSignalById,
+  getSignalChannel,
+  getUnnotifiedSettledTelegramSignals,
+  getUserByTelegramId,
+  getUserDailyQuota,
+  getUserSignals,
+  getUserStats,
+  getUserTodayOutcomeSummary,
+  insertSignal,
+  listActiveSignalChannels,
+  listSignalChannels,
+  markChannelError,
+  markChannelSignalDispatched,
+  markSignalTelegramResultSent,
+  resetBotCustomEmojis,
+  setBotCustomEmoji,
+  setBotSetting,
+  setSignalTelegramMessage,
+  updateScannerConfig,
+  updateSignalChannelSettings,
+  updateUserPreferences,
+  upsertSignalChannel,
+  upsertTelegramUser,
+  type BotCustomEmojiRow,
+  type SignalChannelRow,
+  type SignalRow,
+  type UserRow,
+} from './db.ts';
+import { claimAdminPasscode, getAdminClaimStatus, verifyAdminPasscode } from './auth.ts';
+import { fetchCandles, fetchMarkets, fetchMultiCandles, isNxeConfigured } from './nxeClient.ts';
+import {
+  analyzeMarketCandles,
+  buildSignalScreenshot,
+  formatTimeframeLabel,
+  type MarketAnalysisDiagnostics,
+} from './analyzer.ts';
+import { generateTradeResultScreenshotSvg, renderScreenshotPng } from './screenshot.ts';
+import { verifyAllPendingSignals, verifySignalsForUser } from './verifier.ts';
+
+interface TelegramBotState {
+  configured: boolean;
+  botUsername: string | null;
+  menuConfigured: boolean;
+  miniAppEnabled: boolean;
+  mode: 'polling' | 'webhook';
+  polling: boolean;
+  lastPollOkAt: number | null;
+  lastError: string | null;
+}
+
+type TgButtonStyle = 'primary' | 'success' | 'danger';
+
+interface TgInlineBtn {
+  text: string;
+  callback_data?: string;
+  url?: string;
+  web_app?: { url: string };
+  style?: TgButtonStyle;
+  icon_custom_emoji_id?: string;
+}
+
+function getPlatformPublicOrigin(): string | null {
+  const rawCandidates = [
+    process.env.RENDER_EXTERNAL_URL?.trim(),
+    process.env.KOYEB_PUBLIC_DOMAIN?.trim()
+      ? `https://${process.env.KOYEB_PUBLIC_DOMAIN.trim().replace(/^https?:\/\//i, '')}`
+      : undefined,
+    process.env.RAILWAY_PUBLIC_DOMAIN?.trim()
+      ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN.trim().replace(/^https?:\/\//i, '')}`
+      : undefined,
+    process.env.FLY_APP_NAME?.trim()
+      ? `https://${process.env.FLY_APP_NAME.trim()}.fly.dev`
+      : undefined,
+  ];
+  for (const raw of rawCandidates) {
+    if (!raw || !/^https:\/\//i.test(raw)) continue;
+    try {
+      return new URL(raw).origin;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function getMiniAppUrl(): string | null {
+  const candidates = [
+    process.env.MINI_APP_URL?.trim(),
+    process.env.SHARED_APP_URL?.trim(),
+    process.env.TELEGRAM_WEBHOOK_URL?.trim(),
+    getPlatformPublicOrigin(),
+    process.env.APP_URL?.trim(),
+  ];
+  for (const raw of candidates) {
+    if (!raw || !/^https:\/\//i.test(raw)) continue;
+    try {
+      const parsed = new URL(raw);
+      // ais-dev-* URLs require Google authentication and return 403 inside Telegram WebView
+      if (parsed.hostname.startsWith('ais-dev-')) continue;
+      return parsed.origin;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+interface TgReplyBtn {
+  text: string;
+  style?: TgButtonStyle;
+  icon_custom_emoji_id?: string;
+}
+
+interface TgMessageEntity {
+  type: string;
+  offset: number;
+  length: number;
+  custom_emoji_id?: string;
+}
+
+// Telegram built-in full-screen particle celebration effect ID for WIN results
+const TG_EFFECT_WIN_CONFETTI = '5046509860389126442';
+
+const botState: TelegramBotState = {
+  configured: false,
+  botUsername: null,
+  menuConfigured: false,
+  miniAppEnabled: false,
+  mode: 'polling',
+  polling: false,
+  lastPollOkAt: null,
+  lastError: null,
+};
+
+let pollingOffset = 0;
+let pollingActive = false;
+let autoResultTimerStarted = false;
+let channelTickTimerStarted = false;
+let channelTickRunning = false;
+let botSelfId: number | null = null;
+const pendingEmojiSlotByUser = new Map<string, string>();
+const chatQueues = new Map<number, Promise<void>>();
+
+interface TelegramUserObj {
+  id: number;
+  username?: string;
+  first_name?: string;
+  last_name?: string;
+  is_bot?: boolean;
+}
+
+interface TelegramChatObj {
+  id: number;
+  type?: string;
+  title?: string;
+  username?: string;
+}
+
+export interface TelegramUpdate {
+  update_id?: number;
+  message?: {
+    chat?: TelegramChatObj;
+    from?: TelegramUserObj;
+    message_id?: number;
+    text?: string;
+    entities?: TgMessageEntity[];
+    forward_from_chat?: TelegramChatObj;
+    forward_origin?: {
+      type?: string;
+      chat?: TelegramChatObj;
+    };
+  };
+  callback_query?: {
+    id: string;
+    from?: TelegramUserObj;
+    message?: {
+      chat?: TelegramChatObj;
+      message_id?: number;
+      photo?: unknown[];
+      text?: string;
+    };
+    data?: string;
+  };
+  my_chat_member?: {
+    chat?: TelegramChatObj;
+    from?: TelegramUserObj;
+    date?: number;
+    old_chat_member?: {
+      status?: string;
+      can_post_messages?: boolean;
+      user?: TelegramUserObj;
+    };
+    new_chat_member?: {
+      status?: string;
+      can_post_messages?: boolean;
+      user?: TelegramUserObj;
+    };
+  };
+  channel_post?: {
+    chat?: TelegramChatObj;
+    message_id?: number;
+    text?: string;
+  };
+}
+
+function escapeHtml(value: string | number): string {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function stripTgEmojiTags(html: string): string {
+  return html.replace(/<tg-emoji[^>]*>(.*?)<\/tg-emoji>/g, '$1');
+}
+
+function stripHtmlToPlain(html: string): string {
+  return stripTgEmojiTags(html)
+    .replace(/<\/?(?:b|strong|i|em|code|pre|blockquote|u|s|a)(?:\s+[^>]*)?>/gi, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function stripButtonCustomIcons(replyMarkup?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!replyMarkup) return undefined;
+  const clone = JSON.parse(JSON.stringify(replyMarkup)) as Record<string, unknown>;
+  const mapRows = (rows: unknown) => {
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      for (const btn of row) {
+        if (btn && typeof btn === 'object') {
+          const rec = btn as Record<string, unknown>;
+          if ('icon_custom_emoji_id' in rec) {
+            delete rec.icon_custom_emoji_id;
+          }
+        }
+      }
+    }
+  };
+  if (clone.inline_keyboard) mapRows(clone.inline_keyboard);
+  if (clone.keyboard) mapRows(clone.keyboard);
+  return clone;
+}
+
+function stripButtonStylesAndIcons(replyMarkup?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!replyMarkup) return undefined;
+  const clone = JSON.parse(JSON.stringify(replyMarkup)) as Record<string, unknown>;
+  const mapRows = (rows: unknown) => {
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      for (const btn of row) {
+        if (btn && typeof btn === 'object') {
+          const rec = btn as Record<string, unknown>;
+          if ('icon_custom_emoji_id' in rec) delete rec.icon_custom_emoji_id;
+          if ('style' in rec) delete rec.style;
+        }
+      }
+    }
+  };
+  if (clone.inline_keyboard) mapRows(clone.inline_keyboard);
+  if (clone.keyboard) mapRows(clone.keyboard);
+  return clone;
+}
+
+function getEmojiMap(): Record<string, BotCustomEmojiRow> {
+  return getBotCustomEmojis();
+}
+
+// Render <tg-emoji emoji-id="...">fallback</tg-emoji> when slot has a Telegram Premium custom emoji
+function ce(slot: string, defaultFallback: string, emojiMap?: Record<string, BotCustomEmojiRow>): string {
+  const map = emojiMap ?? getEmojiMap();
+  const entry = map[slot];
+  if (entry && /^\d{10,25}$/.test(entry.emoji_id)) {
+    return `<tg-emoji emoji-id="${entry.emoji_id}">${escapeHtml(entry.fallback || defaultFallback)}</tg-emoji>`;
+  }
+  return defaultFallback;
+}
+
+// Build an inline button with icon_custom_emoji_id when configured + fallback emoji prefix when not
+function makeBtn(
+  slot: string,
+  cleanLabel: string,
+  fallbackEmoji: string,
+  callbackData: string,
+  style?: TgButtonStyle,
+  emojiMap?: Record<string, BotCustomEmojiRow>,
+): TgInlineBtn {
+  const map = emojiMap ?? getEmojiMap();
+  const entry = map[slot];
+  if (entry && /^\d{10,25}$/.test(entry.emoji_id)) {
+    return {
+      text: cleanLabel,
+      callback_data: callbackData,
+      icon_custom_emoji_id: entry.emoji_id,
+      ...(style ? { style } : {}),
+    };
+  }
+  return {
+    text: fallbackEmoji ? `${fallbackEmoji} ${cleanLabel}` : cleanLabel,
+    callback_data: callbackData,
+    ...(style ? { style } : {}),
+  };
+}
+
+function getBotToken(): string | null {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  return token && token.length > 10 ? token : null;
+}
+
+async function callTelegramApiRaw<T>(
+  method: string,
+  body?: Record<string, unknown>,
+  timeoutMs = 32000,
+): Promise<{ ok: boolean; result: T | null; description?: string; errorCode?: number }> {
+  const token = getBotToken();
+  if (!token) return { ok: false, result: null, description: 'Missing TELEGRAM_BOT_TOKEN' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: body ? 'POST' : 'GET',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+    const json = (await res.json()) as {
+      ok: boolean;
+      result?: T;
+      error_code?: number;
+      description?: string;
+    };
+    if (!json.ok) {
+      if (json.error_code === 409) {
+        throw new Error('TELEGRAM_CONFLICT_409');
+      }
+      const desc = json.description || `HTTP ${res.status}`;
+      if (!desc.toLowerCase().includes('message is not modified') && method !== 'setMessageReaction') {
+        console.error(`[TelegramBot API] ${method} failed (${json.error_code ?? res.status}): ${desc}`);
+      }
+      return {
+        ok: false,
+        result: null,
+        errorCode: json.error_code,
+        description: desc,
+      };
+    }
+    return { ok: true, result: json.result ?? null };
+  } catch (err) {
+    if (err instanceof Error && err.message === 'TELEGRAM_CONFLICT_409') {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : 'Network error';
+    if (method !== 'setMessageReaction') {
+      console.error(`[TelegramBot API] ${method} exception: ${msg}`);
+    }
+    return { ok: false, result: null, description: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callTelegramApi<T>(method: string, body?: Record<string, unknown>): Promise<T | null> {
+  const res = await callTelegramApiRaw<T>(method, body);
+  return res.ok ? res.result : null;
+}
+
+function reactTelegramMessage(chatId: number, messageId: number, emoji: string): void {
+  void callTelegramApiRaw('setMessageReaction', {
+    chat_id: chatId,
+    message_id: messageId,
+    reaction: [{ type: 'emoji', emoji }],
+    is_big: true,
+  });
+}
+
+async function sendOrEditMessage(
+  chatId: number,
+  htmlText: string,
+  replyMarkup?: Record<string, unknown>,
+  editMessageId?: number,
+  messageEffectId?: string,
+): Promise<{ message_id?: number } | null> {
+  if (editMessageId) {
+    const editRes = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text: htmlText,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    if (editRes.ok) {
+      return editRes.result ?? { message_id: editMessageId };
+    }
+    if (editRes.description && editRes.description.toLowerCase().includes('message is not modified')) {
+      return { message_id: editMessageId };
+    }
+    // Tier 2 edit: strip custom emoji tags/icons
+    const safeEdit = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text: stripTgEmojiTags(htmlText),
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: stripButtonCustomIcons(replyMarkup) } : {}),
+    });
+    if (safeEdit.ok) {
+      return safeEdit.result ?? { message_id: editMessageId };
+    }
+    if (safeEdit.description && safeEdit.description.toLowerCase().includes('message is not modified')) {
+      return { message_id: editMessageId };
+    }
+    // Tier 3 edit: strip button style & custom icons
+    const plainBtnEdit = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text: stripTgEmojiTags(htmlText),
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: stripButtonStylesAndIcons(replyMarkup) } : {}),
+    });
+    if (plainBtnEdit.ok) {
+      return plainBtnEdit.result ?? { message_id: editMessageId };
+    }
+  }
+
+  // Tier 1 send
+  const sendRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: htmlText,
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    ...(messageEffectId ? { message_effect_id: messageEffectId } : {}),
+  });
+  if (sendRes.ok) return sendRes.result;
+
+  // Tier 2 send: strip custom emoji tags/icons & message_effect_id
+  const retryRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: stripTgEmojiTags(htmlText),
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: stripButtonCustomIcons(replyMarkup) } : {}),
+  });
+  if (retryRes.ok) return retryRes.result;
+
+  // Tier 3 send: strip button style & custom icons (keeps HTML)
+  const safeStyledRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: stripTgEmojiTags(htmlText),
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: stripButtonStylesAndIcons(replyMarkup) } : {}),
+  });
+  if (safeStyledRes.ok) return safeStyledRes.result;
+
+  // Tier 4 send: plain text fallback
+  const plainRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: stripHtmlToPlain(htmlText),
+    ...(replyMarkup ? { reply_markup: stripButtonStylesAndIcons(replyMarkup) } : {}),
+  });
+  if (plainRes.ok) return plainRes.result;
+
+  return null;
+}
+
+async function sendTelegramPhotoPng(
+  chatId: number,
+  pngBuffer: Buffer,
+  filename: string,
+  htmlCaption: string,
+  replyMarkup?: Record<string, unknown>,
+  replyToMessageId?: number,
+  messageEffectId?: string,
+): Promise<{ ok: boolean; messageId: number | null }> {
+  const token = getBotToken();
+  if (!token) return { ok: false, messageId: null };
+
+  const attemptSend = async (
+    withEffect: boolean,
+    withHtml: boolean,
+    captionText: string,
+    markup?: Record<string, unknown>,
+  ) => {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('caption', captionText.slice(0, 1020));
+    if (withHtml) {
+      form.append('parse_mode', 'HTML');
+    }
+    if (replyToMessageId) {
+      form.append('reply_to_message_id', String(replyToMessageId));
+    }
+    if (withEffect && messageEffectId) {
+      form.append('message_effect_id', messageEffectId);
+    }
+    if (markup) {
+      form.append('reply_markup', JSON.stringify(markup));
+    }
+    form.append('photo', new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }), `${filename}.png`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18000);
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+        method: 'POST',
+        body: form,
+        signal: controller.signal,
+      });
+      const json = (await res.json()) as {
+        ok: boolean;
+        error_code?: number;
+        description?: string;
+        result?: { message_id?: number };
+      };
+      if (!json.ok) {
+        console.error(`[TelegramBot API] sendPhoto failed (${json.error_code ?? res.status}): ${json.description || 'Unknown'}`);
+      }
+      return {
+        ok: Boolean(json.ok),
+        messageId: typeof json.result?.message_id === 'number' ? json.result.message_id : null,
+      };
+    } catch (err) {
+      console.error(`[TelegramBot API] sendPhoto exception: ${err instanceof Error ? err.message : 'Unknown'}`);
+      return { ok: false, messageId: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const first = await attemptSend(Boolean(messageEffectId), true, htmlCaption, replyMarkup);
+  if (first.ok) return first;
+
+  if (messageEffectId) {
+    const withoutEffect = await attemptSend(false, true, htmlCaption, replyMarkup);
+    if (withoutEffect.ok) return withoutEffect;
+  }
+
+  const withoutCustom = await attemptSend(false, true, stripTgEmojiTags(htmlCaption), stripButtonCustomIcons(replyMarkup));
+  if (withoutCustom.ok) return withoutCustom;
+
+  const withoutStyle = await attemptSend(false, true, stripTgEmojiTags(htmlCaption), stripButtonStylesAndIcons(replyMarkup));
+  if (withoutStyle.ok) return withoutStyle;
+
+  return attemptSend(false, false, stripHtmlToPlain(htmlCaption), stripButtonStylesAndIcons(replyMarkup));
+}
+
+// Bottom persistent bar: ONLY Start Bot (Sky Blue) & Get Unlimited (Green), supporting custom Premium Emoji icons
+function getBottomReplyKeyboard() {
+  const emojiMap = getEmojiMap();
+  const startCustom = emojiMap.brand?.emoji_id;
+  const vipCustom = emojiMap.crown?.emoji_id;
+
+  const startBtn: TgReplyBtn =
+    startCustom && /^\d{10,25}$/.test(startCustom)
+      ? { text: 'Start Bot', style: 'primary', icon_custom_emoji_id: startCustom }
+      : { text: '⚡ Start Bot', style: 'primary' };
+
+  const vipBtn: TgReplyBtn =
+    vipCustom && /^\d{10,25}$/.test(vipCustom)
+      ? { text: 'Get Unlimited', style: 'success', icon_custom_emoji_id: vipCustom }
+      : { text: '👑 Get Unlimited', style: 'success' };
+
+  return {
+    keyboard: [[startBtn, vipBtn]],
+    resize_keyboard: true,
+    is_persistent: true,
+  };
+}
+
+// Layered color-graded inline tool grid inside chat (Admin Panel shown ONLY to Bot Owner)
+function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_keyboard: TgInlineBtn[][] } {
+  const isBn = lang === 'bn';
+  const map = getEmojiMap();
+  const miniAppUrl = getMiniAppUrl();
+  const rows: TgInlineBtn[][] = [];
+
+  if (miniAppUrl && botState.miniAppEnabled) {
+    rows.push([
+      {
+        text: isBn ? '🚀 Open Mini App' : '🚀 Open Mini App',
+        web_app: { url: miniAppUrl },
+        style: 'danger',
+      },
+    ]);
+  }
+
+  rows.push(
+    [
+      makeBtn('live', 'Live Signal', '⚡', 'TOOL:LIVE', 'primary', map),
+      makeBtn('auto', 'Auto Signal', '🤖', 'TOOL:AUTO', 'success', map),
+    ],
+    [
+      makeBtn(
+        'future',
+        isBn ? 'Future Signal · HTF প্রো AI' : 'Future Signal · HTF AI',
+        '🔮',
+        'TOOL:FUTURE',
+        'success',
+        map,
+      ),
+    ],
+    [
+      makeBtn('checker', 'Checker', '🔍', 'TOOL:CHECKER', 'primary', map),
+      makeBtn('perf', 'Bot Performance', '🏆', 'TOOL:PERF', 'primary', map),
+    ],
+    [
+      makeBtn('volatility', 'Volatility Scanner', '📊', 'TOOL:VOLATILITY', 'primary', map),
+      makeBtn('pulse', 'Market Pulse', '📡', 'TOOL:PULSE', 'primary', map),
+    ],
+    [
+      makeBtn('results', 'My Results & Win/Loss', '📈', 'TOOL:RESULTS', 'success', map),
+    ],
+    [
+      makeBtn('pair', 'Pair Insight', '🎯', 'TOOL:PAIR', 'primary', map),
+      makeBtn('payout', 'Live Payouts', '💰', 'TOOL:PAYOUTS', 'primary', map),
+    ],
+    [
+      makeBtn(
+        'crown',
+        isBn ? 'আনলিমিটেড প্রো প্ল্যান নিন' : 'Upgrade Unlimited Pro',
+        '👑',
+        'TOOL:PLANS',
+        'success',
+        map,
+      ),
+    ],
+    [
+      makeBtn(
+        'settings',
+        isBn ? 'Settings / বাংলা' : 'Settings / EN',
+        '⚙️',
+        'TOOL:SETTINGS',
+        'primary',
+        map,
+      ),
+      makeBtn(
+        'back',
+        isBn ? 'রিফ্রেশ মেনু' : 'Refresh Menu',
+        '🔄',
+        'TOOL:MENU',
+        'danger',
+        map,
+      ),
+    ],
+  );
+
+  if (isOwner) {
+    rows.push([
+      makeBtn(
+        'shield',
+        isBn ? 'ওনার এডমিন প্যানেল' : 'Owner Admin Panel',
+        '🛡',
+        'TOOL:ADMIN',
+        'danger',
+        map,
+      ),
+    ]);
+  }
+
+  return { inline_keyboard: rows };
+}
+
+function isMembershipActive(user: UserRow): boolean {
+  return (
+    user.membership_status === 'ACTIVE' &&
+    user.membership_expires_at !== null &&
+    user.membership_expires_at > Date.now()
+  );
+}
+
+function getMtgLabel(user: UserRow): string {
+  return (user.preferred_mtg ?? 1) === 1 ? '1-Step MTG' : 'No MTG';
+}
+
+function parseOwnerIds(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^\d{4,20}$/.test(s));
+}
+
+export function getBotOwnerIds(): string[] {
+  const set = new Set<string>([
+    ...parseOwnerIds(process.env.OWNER_TELEGRAM_ID),
+    ...parseOwnerIds(getBotSetting('bot_owner_tg_id')),
+    ...parseOwnerIds(getBotSetting('emoji_owner_tg_id')),
+  ]);
+  return Array.from(set);
+}
+
+export function getBotOwnerId(): string | null {
+  return getBotOwnerIds()[0] ?? null;
+}
+
+export function isBotOwner(tgId: string): boolean {
+  return getBotOwnerIds().includes(tgId);
+}
+
+export async function syncOwnerTelegramCommands(ownerTgId?: string | null): Promise<void> {
+  if (!getBotToken()) return;
+  const targets = ownerTgId ? parseOwnerIds(ownerTgId) : getBotOwnerIds();
+  for (const targetId of targets) {
+    await callTelegramApiRaw('setMyCommands', {
+      scope: { type: 'chat', chat_id: Number(targetId) },
+      commands: [
+        { command: 'start', description: 'Open TRADER EYASIN X PRO tools' },
+        { command: 'profile', description: 'View membership status and signal accuracy' },
+        { command: 'plans', description: 'View Weekly ($7) and Monthly ($15) plans' },
+        { command: 'admin', description: 'Owner-Only Admin Panel' },
+        { command: 'channels', description: 'Owner-Only Channel Auto Signal Manager' },
+        { command: 'addchannel', description: 'Connect a Telegram channel for auto signals' },
+        { command: 'emoji', description: 'Owner-Only Premium Emoji Studio' },
+      ],
+    });
+  }
+}
+
+export async function setBotOwnerId(tgId: string): Promise<void> {
+  setBotSetting('bot_owner_tg_id', tgId);
+  setBotSetting('emoji_owner_tg_id', tgId);
+  await syncOwnerTelegramCommands(tgId);
+}
+
+export async function addBotOwnerId(tgId: string): Promise<void> {
+  if (!/^\d{4,20}$/.test(tgId)) return;
+  const current = new Set<string>([
+    ...parseOwnerIds(getBotSetting('bot_owner_tg_id')),
+    ...parseOwnerIds(getBotSetting('emoji_owner_tg_id')),
+    tgId,
+  ]);
+  const joined = Array.from(current).join(',');
+  setBotSetting('bot_owner_tg_id', joined);
+  setBotSetting('emoji_owner_tg_id', joined);
+  await syncOwnerTelegramCommands(tgId);
+}
+
+function compareBestAnalysis(a: MarketAnalysisDiagnostics, b: MarketAnalysisDiagnostics): number {
+  if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+  if (b.score !== a.score) return b.score - a.score;
+  if (b.directionalMargin !== a.directionalMargin) return b.directionalMargin - a.directionalMargin;
+  if (b.payout !== a.payout) return b.payout - a.payout;
+  return a.freshness.lagSeconds - b.freshness.lagSeconds;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function animateTouchFrame(
+  chatId: number,
+  editMessageId: number | undefined,
+  htmlFrame: string,
+): Promise<number | undefined> {
+  const res = await sendOrEditMessage(chatId, htmlFrame, undefined, editMessageId);
+  return res?.message_id ?? editMessageId;
+}
+
+async function sendToolsMenu(
+  chatId: number,
+  lang: 'en' | 'bn',
+  withBottomBar = false,
+  user?: UserRow,
+  editMessageId?: number,
+): Promise<void> {
+  const map = getEmojiMap();
+  const brandIcon = ce('brand', '💎', map);
+  const crownIcon = ce('crown', '👑', map);
+  const liveIcon = ce('live', '⚡', map);
+  const futureIcon = ce('future', '🔮', map);
+  const settingsIcon = ce('settings', '⚙️', map);
+  const resultsIcon = ce('results', '📊', map);
+  const isOwner = user ? isBotOwner(user.telegram_id) : false;
+
+  if (withBottomBar) {
+    const startText =
+      lang === 'bn'
+        ? `<b>${brandIcon} TRADER EYASIN X PRO</b>\n<i>✨ সিস্টেম কানেক্টেড — নিচের কন্ট্রোল প্যানেল থেকে শুরু করুন।</i>`
+        : `<b>${brandIcon} TRADER EYASIN X PRO</b>\n<i>✨ Quantum Engine Connected — Select a tool below.</i>`;
+    const bottomKb = getBottomReplyKeyboard();
+    const barRes = await callTelegramApiRaw('sendMessage', {
+      chat_id: chatId,
+      text: startText,
+      parse_mode: 'HTML',
+      reply_markup: bottomKb,
+    });
+    if (!barRes.ok) {
+      const retryBar = await callTelegramApiRaw('sendMessage', {
+        chat_id: chatId,
+        text: stripTgEmojiTags(startText),
+        parse_mode: 'HTML',
+        reply_markup: stripButtonCustomIcons(bottomKb),
+      });
+      if (!retryBar.ok) {
+        await callTelegramApiRaw('sendMessage', {
+          chat_id: chatId,
+          text: stripTgEmojiTags(startText),
+          parse_mode: 'HTML',
+          reply_markup: stripButtonStylesAndIcons(bottomKb),
+        });
+      }
+    }
+  }
+
+  let cardHtml = `<blockquote><b>${brandIcon} TRADER EYASIN X PRO</b></blockquote>`;
+  if (user) {
+    const q = getUserDailyQuota(user);
+    const today = getUserTodayOutcomeSummary(user.telegram_id);
+    const tfLabel = formatTimeframeLabel(user.preferred_tf || 60).toUpperCase();
+    const filterLabel = user.preferred_market_filter || 'ALL';
+    const mtgLabel = getMtgLabel(user);
+    const planLine = q.isPaid
+      ? `${crownIcon} <b>Plan:</b> <code>${escapeHtml(user.membership_plan)} PRO</code> · <code>UNLIMITED</code>`
+      : `🆓 <b>Plan:</b> <code>FREE</code> · ${liveIcon} Live <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} Future <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
+    cardHtml = [
+      `<blockquote><b>${brandIcon} TRADER EYASIN X PRO</b>`,
+      planLine,
+      `${settingsIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(filterLabel)}</code> · <code>${escapeHtml(mtgLabel)}</code>`,
+      `${resultsIcon} <b>Today:</b> <code>${today.wins}W - ${today.losses}L</code> · 👨🏻‍💻 <code>@tradereyasin7</code></blockquote>`,
+    ].join('\n');
+  }
+
+  const promptLine = lang === 'bn' ? '👇 <b>একটি টুল নির্বাচন করুন:</b>' : '👇 <b>Choose a tool below:</b>';
+  await sendOrEditMessage(chatId, `${cardHtml}\n\n${promptLine}`, getToolsInlineKeyboard(lang, isOwner), editMessageId);
+}
+
+async function sendMembershipGateMessage(
+  chatId: number,
+  user: UserRow,
+  lang: 'en' | 'bn',
+  reason?: 'LIVE_LIMIT' | 'FUTURE_LIMIT' | 'PRO_TOOL' | 'SUSPENDED',
+  editMessageId?: number,
+): Promise<void> {
+  const isBn = lang === 'bn';
+  const q = getUserDailyQuota(user);
+  const map = getEmojiMap();
+  const crownIcon = ce('crown', '👑', map);
+  const brandIcon = ce('brand', '💎', map);
+
+  const header =
+    reason === 'SUSPENDED'
+      ? isBn
+        ? '🚫 <b>আপনার অ্যাকাউন্ট সাসপেন্ড করা হয়েছে</b>'
+        : '🚫 <b>Account Suspended</b>'
+      : reason === 'LIVE_LIMIT'
+        ? isBn
+          ? `⏳ <b>আজকের ফ্রি Live Signal লিমিট (${FREE_DAILY_LIMITS.LIVE}/${FREE_DAILY_LIMITS.LIVE}) শেষ!</b>`
+          : `⏳ <b>Daily Free Live Limit (${FREE_DAILY_LIMITS.LIVE}/${FREE_DAILY_LIMITS.LIVE}) Reached</b>`
+        : reason === 'FUTURE_LIMIT'
+          ? isBn
+            ? `⏳ <b>আজকের ফ্রি Future Signal লিমিট (${FREE_DAILY_LIMITS.FUTURE}/${FREE_DAILY_LIMITS.FUTURE}) শেষ!</b>`
+            : `⏳ <b>Daily Free Future Limit (${FREE_DAILY_LIMITS.FUTURE}/${FREE_DAILY_LIMITS.FUTURE}) Reached</b>`
+          : isBn
+            ? `${crownIcon} <b>আনলিমিটেড প্রো মেম্বারশিপ প্ল্যান</b>`
+            : `${crownIcon} <b>Unlimited Pro Membership Plans</b>`;
+
+  const planCode = user.membership_plan === 'NONE' ? 'FREE' : user.membership_plan;
+  const text = isBn
+    ? [
+        `<blockquote>${header}`,
+        `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
+        `🛡 <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
+        `📊 <b>আজকের ফ্রি কোটা:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
+        '',
+        `🆓 <b>ফ্রি প্ল্যান:</b> প্রতিদিন <code>${FREE_DAILY_LIMITS.LIVE}</code>টি Live ও <code>${FREE_DAILY_LIMITS.FUTURE}</code>টি Future Signal`,
+        `${crownIcon} <b>পেইড আনলিমিটেড প্ল্যান:</b>`,
+        '• <b>WEEKLY PRO:</b> <code>$7</code> (৭ দিন — আনলিমিটেড)',
+        '• <b>MONTHLY PRO:</b> <code>$15</code> (৩০ দিন — আনলিমিটেড)',
+        '',
+        '<i>অ্যাক্টিভেশনের জন্য নিচের বাটনে চাপ দিন অথবা যোগাযোগ করুন: @tradereyasin7</i>',
+      ].join('\n')
+    : [
+        `<blockquote>${header}`,
+        `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
+        `🛡 <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
+        `📊 <b>Today Quota:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
+        '',
+        `🆓 <b>Free Plan:</b> <code>${FREE_DAILY_LIMITS.LIVE}</code> Live &amp; <code>${FREE_DAILY_LIMITS.FUTURE}</code> Future Signals/day`,
+        `${crownIcon} <b>Paid Unlimited Plans:</b>`,
+        '• <b>WEEKLY PRO:</b> <code>$7</code> (7 days — Unlimited)',
+        '• <b>MONTHLY PRO:</b> <code>$15</code> (30 days — Unlimited)',
+        '',
+        '<i>Tap below to request instant activation or contact @tradereyasin7.</i>',
+      ].join('\n');
+
+  const markup: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [
+      [
+        makeBtn('brand', 'Request Weekly ($7)', '💎', 'REQ_PLAN:WEEKLY', 'primary', map),
+        makeBtn('crown', 'Request Monthly ($15)', '👑', 'REQ_PLAN:MONTHLY', 'success', map),
+      ],
+      [makeBtn('back', isBn ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+    ],
+  };
+
+  void brandIcon;
+  await sendOrEditMessage(chatId, text, markup, editMessageId);
+}
+
+async function sendSettingsMenu(chatId: number, user: UserRow, editMessageId?: number): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const tf = user.preferred_tf || 60;
+  const filter = user.preferred_market_filter || 'ALL';
+  const mtg = (user.preferred_mtg ?? 1) === 1 ? 1 : 0;
+  const map = getEmojiMap();
+  const settingsIcon = ce('settings', '⚙️', map);
+  const shieldIcon = ce('shield', '🛡', map);
+  const clockIcon = ce('clock', '⏱', map);
+  const customCount = Object.keys(map).length;
+
+  const isOwner = isBotOwner(user.telegram_id);
+  const text =
+    lang === 'bn'
+      ? [
+          `<blockquote><b>${settingsIcon} সেটিংস ও পছন্দসমূহ</b>`,
+          '🌐 <b>ভাষা:</b> <code>বাংলা</code>',
+          `${clockIcon} <b>টাইমফ্রেম:</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
+          `📊 <b>মার্কেট ফিল্টার:</b> <code>${escapeHtml(filter)}</code>`,
+          `${shieldIcon} <b>MTG মোড:</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
+          ...(isOwner ? [`✨ <b>Premium Emoji:</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} টি সেট করা</code>`] : []),
+          '</blockquote>',
+          '',
+          '👇 <i>যেকোনো অপশন পরিবর্তন করতে ট্যাপ করুন:</i>',
+        ].join('\n')
+      : [
+          `<blockquote><b>${settingsIcon} Settings &amp; Preferences</b>`,
+          '🌐 <b>Language:</b> <code>English</code>',
+          `${clockIcon} <b>Timeframe:</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
+          `📊 <b>Market Filter:</b> <code>${escapeHtml(filter)}</code>`,
+          `${shieldIcon} <b>MTG Mode:</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
+          ...(isOwner ? [`✨ <b>Premium Emojis:</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} active</code>`] : []),
+          '</blockquote>',
+          '',
+          '👇 <i>Tap any button below to update instantly:</i>',
+        ].join('\n');
+
+  const inlineRows: TgInlineBtn[][] = [
+    [
+      { text: lang === 'en' ? '✓ English' : 'English', callback_data: 'SET_LANG:en', style: lang === 'en' ? 'success' : 'primary' },
+      { text: lang === 'bn' ? '✓ বাংলা' : 'বাংলা', callback_data: 'SET_LANG:bn', style: lang === 'bn' ? 'success' : 'primary' },
+    ],
+    [
+      { text: tf === 60 ? '✓ M1' : 'M1', callback_data: 'SET_TF:60', style: tf === 60 ? 'success' : 'primary' },
+      { text: tf === 120 ? '✓ M2' : 'M2', callback_data: 'SET_TF:120', style: tf === 120 ? 'success' : 'primary' },
+      { text: tf === 300 ? '✓ M5' : 'M5', callback_data: 'SET_TF:300', style: tf === 300 ? 'success' : 'primary' },
+      { text: tf === 900 ? '✓ M15' : 'M15', callback_data: 'SET_TF:900', style: tf === 900 ? 'success' : 'primary' },
+    ],
+    [
+      { text: filter === 'ALL' ? '✓ ALL' : 'ALL', callback_data: 'SET_FILTER:ALL', style: filter === 'ALL' ? 'success' : 'primary' },
+      { text: filter === 'OTC' ? '✓ OTC' : 'OTC', callback_data: 'SET_FILTER:OTC', style: filter === 'OTC' ? 'success' : 'primary' },
+      { text: filter === 'REAL' ? '✓ REAL' : 'REAL', callback_data: 'SET_FILTER:REAL', style: filter === 'REAL' ? 'success' : 'primary' },
+    ],
+    [
+      { text: mtg === 1 ? '✓ 1-Step MTG' : '1-Step MTG', callback_data: 'SET_MTG:1', style: mtg === 1 ? 'success' : 'primary' },
+      { text: mtg === 0 ? '✓ No MTG' : 'No MTG', callback_data: 'SET_MTG:0', style: mtg === 0 ? 'success' : 'primary' },
+    ],
+  ];
+
+  if (isOwner) {
+    inlineRows.push([
+      makeBtn('brand', lang === 'bn' ? 'Premium Emoji স্টুডিও' : 'Premium Emoji Studio', '✨', 'TOOL:EMOJIS', 'success', map),
+      makeBtn('shield', lang === 'bn' ? 'এডমিন প্যানেল' : 'Admin Panel', '🛡', 'TOOL:ADMIN', 'danger', map),
+    ]);
+  }
+
+  inlineRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+
+  await sendOrEditMessage(chatId, text, { inline_keyboard: inlineRows }, editMessageId);
+}
+
+// Premium Emoji Studio inside Telegram Bot — strictly Owner-only
+async function sendEmojiStudioMenu(chatId: number, user: UserRow, editMessageId?: number): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const tgId = user.telegram_id;
+  const map = getEmojiMap();
+
+  if (!isBotOwner(tgId)) {
+    await sendToolsMenu(chatId, lang, false, user, editMessageId);
+    return;
+  }
+
+  const activeSlot = pendingEmojiSlotByUser.get(tgId);
+  const activeCount = Object.keys(map).length;
+  const previewLine = BOT_EMOJI_SLOTS.slice(0, 10)
+    .map((s) => ce(s.slot, s.defaultFallback, map))
+    .join(' ');
+
+  const text =
+    lang === 'bn'
+      ? [
+          `<blockquote><b>✨ প্রিমিয়াম ইমোজি স্টুডিও (${activeCount}/${BOT_EMOJI_SLOTS.length} সক্রিয়)</b>`,
+          `🎨 <b>বর্তমান প্রিভিউ:</b> ${previewLine}</blockquote>`,
+          '',
+          activeSlot
+            ? `🎯 <b>সিলেক্টেড স্লট:</b> <code>${escapeHtml(activeSlot)}</code>\n<i>এখন এই চ্যাটে আপনার পছন্দের ১টি Telegram Premium Emoji পাঠান!</i>`
+            : '👇 <b>কিভাবে প্রিমিয়াম ইমোজি সেট করবেন (৩টি সহজ উপায়):</b>\n• ১টি বা একাধিক <b>Telegram Premium Emoji</b> একসাথে চ্যাটে পাঠান — অটো সেট হয়ে যাবে!\n• অথবা আপনার ইমোজি প্যাকের লিংক পাঠান (যেমন: <code>t.me/addemoji/PackName</code>)\n• অথবা নিচের যেকোনো বাটন ট্যাপ করে আলাদা ইমোজি সেট করুন:',
+        ].join('\n')
+      : [
+          `<blockquote><b>✨ Premium Emoji Studio (${activeCount}/${BOT_EMOJI_SLOTS.length} active)</b>`,
+          `🎨 <b>Current Preview:</b> ${previewLine}</blockquote>`,
+          '',
+          activeSlot
+            ? `🎯 <b>Waiting for slot:</b> <code>${escapeHtml(activeSlot)}</code>\n<i>Send any 1 Telegram Premium Emoji in this chat right now!</i>`
+            : '👇 <b>3 Easy Ways to Load Your Telegram Premium Emojis:</b>\n• Send <b>1 or multiple Premium Emojis</b> directly in chat — auto-mapped instantly!\n• Or send a pack link (e.g. <code>t.me/addemoji/PackName</code>)\n• Or tap any slot below to assign a specific button/icon:',
+        ].join('\n');
+
+  const rows: TgInlineBtn[][] = [];
+  for (let i = 0; i < BOT_EMOJI_SLOTS.length; i += 2) {
+    const pair = BOT_EMOJI_SLOTS.slice(i, i + 2).map((s) => {
+      const assigned = Boolean(map[s.slot]);
+      const isSelected = activeSlot === s.slot;
+      const cleanName = s.label.replace(/^[^\w]+/, '').trim();
+      return makeBtn(
+        s.slot,
+        isSelected ? `▶ ${cleanName}` : assigned ? `✓ ${cleanName}` : cleanName,
+        s.defaultFallback,
+        `EMOJI_SLOT:${s.slot}`,
+        isSelected ? 'danger' : assigned ? 'success' : 'primary',
+        map,
+      );
+    });
+    rows.push(pair);
+  }
+
+  rows.push([
+    makeBtn('brand', lang === 'bn' ? 'প্রিভিউ মেনু' : 'Preview Menu', '👀', 'TOOL:MENU', 'success', map),
+    { text: lang === 'bn' ? '🗑 সব রিসেট' : '🗑 Reset All', callback_data: 'EMOJI_RESET', style: 'danger' },
+  ]);
+  rows.push([makeBtn('back', lang === 'bn' ? 'ফিরে যান' : 'Back', '⬅️', 'TOOL:SETTINGS', 'danger', map)]);
+
+  await sendOrEditMessage(chatId, text, { inline_keyboard: rows }, editMessageId);
+}
+
+// Step 1 of Live Signal flow: Select Market Type (OTC vs LIVE)
+async function sendLiveMarketTypeMenu(chatId: number, user: UserRow, editMessageId?: number): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const tfLabel = formatTimeframeLabel(user.preferred_tf || 60).toUpperCase();
+  const mtgLabel = getMtgLabel(user);
+  const map = getEmojiMap();
+  const pulseIcon = ce('pulse', '🌐', map);
+  const settingsIcon = ce('settings', '⚙️', map);
+
+  const text =
+    lang === 'bn'
+      ? [
+          `<blockquote><b>${pulseIcon} মার্কেট টাইপ নির্বাচন করুন</b>`,
+          `${settingsIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
+          '',
+          '👇 <i>একটি মার্কেট বেছে নিন — সাথে সাথে লাইভ অ্যানালাইসিস শুরু হবে।</i>',
+        ].join('\n')
+      : [
+          `<blockquote><b>${pulseIcon} Select Market Type</b>`,
+          `${settingsIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
+          '',
+          '👇 <i>Pick a market — live analysis generates your signal instantly.</i>',
+        ].join('\n');
+
+  const markup: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [
+      [makeBtn('live', 'OTC Markets', '🔥', 'LIVE_MKT:OTC', 'primary', map)],
+      [makeBtn('results', 'LIVE Markets (Real)', '📈', 'LIVE_MKT:REAL', 'success', map)],
+      [makeBtn('settings', 'Settings', '⚙️', 'TOOL:SETTINGS', 'primary', map)],
+      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Back to Menu', '⬅️', 'TOOL:MENU', 'danger', map)],
+    ],
+  };
+
+  await sendOrEditMessage(chatId, text, markup, editMessageId);
+}
+
+// Step 2 of Live Signal flow: Auto Detect #1 Pairs vs Select Manual Pairs
+async function sendAnalysisModeMenu(
+  chatId: number,
+  user: UserRow,
+  marketType: 'OTC' | 'REAL',
+  editMessageId?: number,
+): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const tfLabel = formatTimeframeLabel(user.preferred_tf || 60).toUpperCase();
+  const mtgLabel = getMtgLabel(user);
+  const marketLabel = marketType === 'OTC' ? 'OTC' : 'LIVE';
+  const map = getEmojiMap();
+  const settingsIcon = ce('settings', '⚙️', map);
+  const clockIcon = ce('clock', '⏱', map);
+  const pairIcon = ce('pair', '🎯', map);
+  const volIcon = ce('volatility', '📊', map);
+
+  const text =
+    lang === 'bn'
+      ? [
+          `<blockquote><b>${settingsIcon} অ্যানালাইসিস মোড (${marketLabel})</b>`,
+          `${clockIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
+          '',
+          `<b>${pairIcon} Auto Detect #1 Pairs:</b>`,
+          `<i>সব ${marketLabel} (80%+ পেআউট) পেয়ার স্ক্যান করে সবচেয়ে শক্তিশালী #1 এন্ট্রি খুঁজে দেয়।</i>`,
+          '',
+          `<b>${volIcon} Select Manual Pairs:</b>`,
+          '<i>সর্বোচ্চ পেআউট থেকে সর্বনিম্ন পেআউট অনুযায়ী পেয়ার দেখে নিজের পছন্দের পেয়ার স্ক্যান করুন।</i>',
+        ].join('\n')
+      : [
+          `<blockquote><b>${settingsIcon} Select Analysis Mode (${marketLabel})</b>`,
+          `${clockIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
+          '',
+          `<b>${pairIcon} Auto Detect #1 Pairs:</b>`,
+          `<i>Auto-scans 80%+ payout ${marketLabel} pairs &amp; hunts the #1 best confluence entry.</i>`,
+          '',
+          `<b>${volIcon} Select Manual Pairs:</b>`,
+          `<i>Browse live ${marketLabel} pairs sorted highest to lowest payout.</i>`,
+        ].join('\n');
+
+  const markup: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [
+      [makeBtn('live', 'Auto Detect #1 Pairs', '⚡', `SCAN_AUTO:${marketType}`, 'success', map)],
+      [makeBtn('volatility', 'Select Manual Pairs', '📊', `PAIRS:${marketType}:0`, 'primary', map)],
+      [makeBtn('back', lang === 'bn' ? 'ফিরে যান' : 'Back', '⬅️', 'TOOL:LIVE', 'danger', map)],
+    ],
+  };
+
+  await sendOrEditMessage(chatId, text, markup, editMessageId);
+}
+
+// Step 3a of Live Signal flow: Browse Manual Pairs sorted by highest payout
+async function sendManualPairsGrid(
+  chatId: number,
+  user: UserRow,
+  marketType: 'OTC' | 'REAL',
+  page: number,
+  editMessageId?: number,
+): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const { markets } = await fetchMarkets();
+  const filtered = markets.filter((m) => m.marketType === marketType).sort((a, b) => b.payout - a.payout);
+
+  if (filtered.length === 0) {
+    await sendOrEditMessage(
+      chatId,
+      lang === 'bn'
+        ? `⚠️ <b>বর্তমানে কোনো ${marketType} পেয়ার চালু নেই।</b>`
+        : `⚠️ <b>No active ${marketType} pairs available right now.</b>`,
+      {
+        inline_keyboard: [[makeBtn('back', 'Back', '⬅️', `LIVE_MKT:${marketType}`, 'danger', map)]],
+      },
+      editMessageId,
+    );
+    return;
+  }
+
+  const pageSize = 10;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = filtered.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
+  const keyboardRows: TgInlineBtn[][] = [];
+  for (let i = 0; i < slice.length; i += 2) {
+    const row: TgInlineBtn[] = slice.slice(i, i + 2).map((m) => ({
+      text: `${m.name} (${m.payout}%)`,
+      callback_data: `ANALYZE_PAIR:${m.symbol}`,
+      style: m.payout >= 88 ? 'success' : m.payout >= 80 ? 'primary' : 'danger',
+    }));
+    keyboardRows.push(row);
+  }
+
+  const navRow: TgInlineBtn[] = [];
+  if (safePage > 0) navRow.push({ text: '⬅️ Prev', callback_data: `PAIRS:${marketType}:${safePage - 1}`, style: 'primary' });
+  if (safePage < totalPages - 1) navRow.push({ text: 'Next ➡️', callback_data: `PAIRS:${marketType}:${safePage + 1}`, style: 'primary' });
+  if (navRow.length > 0) keyboardRows.push(navRow);
+
+  keyboardRows.push([makeBtn('back', 'Back', '⬅️', `LIVE_MKT:${marketType}`, 'danger', map)]);
+
+  const highPayoutCount = filtered.filter((m) => m.payout >= 80).length;
+  const volIcon = ce('volatility', '📊', map);
+  const brandIcon = ce('brand', '💎', map);
+  const text =
+    lang === 'bn'
+      ? [
+          `<blockquote><b>${volIcon} একটি ${marketType} পেয়ার নির্বাচন করুন</b>`,
+          `${brandIcon} <b>মোট পেয়ার:</b> <code>${filtered.length}</code> · <b>80%+ পেআউট:</b> <code>${highPayoutCount}</code> · <b>পেজ:</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
+        ].join('\n')
+      : [
+          `<blockquote><b>${volIcon} Select a ${marketType} Pair</b>`,
+          `${brandIcon} <b>Total Pairs:</b> <code>${filtered.length}</code> · <b>80%+ Payout:</b> <code>${highPayoutCount}</code> · <b>Page:</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
+        ].join('\n');
+
+  await sendOrEditMessage(chatId, text, { inline_keyboard: keyboardRows }, editMessageId);
+}
+
+function describeTrendSummary(a: MarketAnalysisDiagnostics): string {
+  if (a.indicators.trendBias === 'BULLISH') return 'Uptrend Follow';
+  if (a.indicators.trendBias === 'BEARISH') return 'Downtrend Follow';
+  return 'Ranging Structure';
+}
+
+function buildSignalCaption(params: {
+  best: MarketAnalysisDiagnostics;
+  mode: 'AUTO' | 'MANUAL' | 'FUTURE';
+  higherTfLabel?: string;
+  entryTimeSec: number;
+  mtgLabel: string;
+  afterQuota: ReturnType<typeof getUserDailyQuota>;
+  signalId: string;
+}): string {
+  const { best, mode, higherTfLabel, entryTimeSec, mtgLabel, afterQuota, signalId } = params;
+  const map = getEmojiMap();
+  const brandIcon = ce('brand', '💎', map);
+  const crownIcon = ce('crown', '👑', map);
+  const volIcon = ce('volatility', '📊', map);
+  const pairIcon = ce('pair', '🎯', map);
+  const resIcon = ce('results', '📈', map);
+  const payIcon = ce('payout', '💰', map);
+  const clockIcon = ce('clock', '🕒', map);
+  const shieldIcon = ce('shield', '🛡', map);
+  const dirIcon =
+    best.direction === 'CALL'
+      ? `${ce('call', '🟢', map)} CALL ▲`
+      : `${ce('put', '🔴', map)} PUT ▼`;
+
+  const entryHHMM = new Date(entryTimeSec * 1000).toISOString().slice(11, 16) + ' UTC';
+  const tfText =
+    mode === 'FUTURE' && higherTfLabel
+      ? `${best.timeframeLabel.toUpperCase()} + ${higherTfLabel.toUpperCase()} HTF`
+      : best.timeframeLabel.toUpperCase();
+
+  const quotaLine = !afterQuota.isPaid
+    ? mode === 'FUTURE'
+      ? `🆓 <b>Free Quota:</b> <code>${afterQuota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code> Future left today`
+      : `🆓 <b>Free Quota:</b> <code>${afterQuota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> Live left today`
+    : `${crownIcon} <b>Plan:</b> <code>UNLIMITED PRO</code>`;
+
+  const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
+  const divNote = best.indicators.rsiDivergence !== 'NONE' ? ` (${best.indicators.rsiDivergence} Div)` : '';
+  const analysisNote = `${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)}${divNote} · MTF ${best.indicators.mtfTrend} · ${best.indicators.srContext}${fibNote}`;
+  const modeLabel = mode === 'FUTURE' ? 'FUTURE SIGNAL' : mode === 'MANUAL' ? 'MANUAL SIGNAL' : 'AUTO #1 SIGNAL';
+
+  return [
+    `<b>${brandIcon} TRADER EYASIN X PRO · ${modeLabel}</b>`,
+    '',
+    `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
+    `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
+    `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
+    `✅ <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
+    `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
+    `⏱ <b>Timeframe:</b> <code>${escapeHtml(tfText)}</code>`,
+    `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
+    `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
+    '',
+    `<blockquote>💡 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
+    quotaLine,
+    '👨🏻‍💻 <b>Developer:</b> @tradereyasin7',
+  ].join('\n');
+}
+
+async function deliverQualifiedSignal(params: {
+  chatId: number;
+  user: UserRow;
+  best: MarketAnalysisDiagnostics;
+  mode: 'AUTO' | 'MANUAL' | 'FUTURE';
+  tfSec: number;
+  higherTf?: number;
+  againCallback: string;
+}): Promise<void> {
+  const { chatId, user, best, mode, tfSec, higherTf, againCallback } = params;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  if (best.direction === 'NEUTRAL') return;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const latestTime = best.freshness.latestCandleTime || nowSec;
+  const entryTime = mode === 'FUTURE' ? latestTime + tfSec : latestTime;
+  const prefix = mode === 'FUTURE' ? 'FUT' : mode === 'MANUAL' ? 'MAN' : 'SIG';
+  const signalId = `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const svg = buildSignalScreenshot(best, signalId, entryTime);
+  const pngBuffer = renderScreenshotPng(svg);
+
+  const tfLabelFull =
+    mode === 'FUTURE' && higherTf
+      ? `${best.timeframeLabel} + ${formatTimeframeLabel(higherTf)} HTF`
+      : best.timeframeLabel;
+
+  insertSignal({
+    id: signalId,
+    telegram_id: user.telegram_id,
+    mode,
+    market_symbol: best.symbol,
+    market_name: best.name,
+    market_type: best.marketType,
+    direction: best.direction,
+    timeframe_sec: tfSec,
+    timeframe_label: tfLabelFull,
+    reference_price: best.price,
+    precision: best.precision,
+    payout: best.payout,
+    score: best.score,
+    category: best.category,
+    indicators_json: JSON.stringify({
+      breakdown: best.breakdown,
+      indicators: best.indicators,
+      supportingEvidence: best.supportingEvidence,
+    }),
+    screenshot_svg: svg,
+    entry_candle_time: entryTime,
+    expiry_candle_time: entryTime + tfSec,
+    status: 'PENDING_VERIFICATION',
+    created_at: Date.now(),
+  });
+
+  const afterQuota = getUserDailyQuota(user);
+  const caption = buildSignalCaption({
+    best,
+    mode,
+    higherTfLabel: higherTf ? formatTimeframeLabel(higherTf) : undefined,
+    entryTimeSec: entryTime,
+    mtgLabel: getMtgLabel(user),
+    afterQuota,
+    signalId,
+  });
+
+  const map = getEmojiMap();
+  const actionKeyboard: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [
+      [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
+      [
+        makeBtn('checker', lang === 'bn' ? 'রেজাল্ট চেক' : 'Check Result', '🔍', `CHECK_SIG:${signalId}`, 'primary', map),
+        makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', 'TOOL:LIVE', 'primary', map),
+      ],
+      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+    ],
+  };
+
+  const sentPhoto = await sendTelegramPhotoPng(
+    chatId,
+    pngBuffer,
+    `${best.symbol}_${signalId}`,
+    caption,
+    actionKeyboard,
+  );
+
+  if (sentPhoto.ok && sentPhoto.messageId) {
+    setSignalTelegramMessage(signalId, chatId, sentPhoto.messageId);
+    if (best.category === 'SURE_SHOT') {
+      reactTelegramMessage(chatId, sentPhoto.messageId, '🔥');
+    }
+  } else if (!sentPhoto.ok) {
+    const fallback = await sendOrEditMessage(chatId, caption, actionKeyboard);
+    if (fallback?.message_id) {
+      setSignalTelegramMessage(signalId, chatId, fallback.message_id);
+    }
+  }
+}
+
+async function runBotScanner(
+  chatId: number,
+  user: UserRow,
+  mode: 'AUTO' | 'FUTURE',
+  overrideFilter?: 'ALL' | 'OTC' | 'REAL',
+  editMessageId?: number,
+): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const quota = getUserDailyQuota(user);
+  if (quota.isSuspended) {
+    await sendMembershipGateMessage(chatId, user, lang, 'SUSPENDED', editMessageId);
+    return;
+  }
+  if (!quota.isPaid) {
+    if (mode === 'AUTO' && (quota.liveRemaining ?? 0) <= 0) {
+      await sendMembershipGateMessage(chatId, user, lang, 'LIVE_LIMIT', editMessageId);
+      return;
+    }
+    if (mode === 'FUTURE' && (quota.futureRemaining ?? 0) <= 0) {
+      await sendMembershipGateMessage(chatId, user, lang, 'FUTURE_LIMIT', editMessageId);
+      return;
+    }
+  }
+  if (!isNxeConfigured()) {
+    await sendOrEditMessage(
+      chatId,
+      lang === 'bn' ? '⚠️ <b>NXE_API_KEY সার্ভারে সেট করা নেই।</b>' : '⚠️ <b>NXE_API_KEY is not configured on the server.</b>',
+      { inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]] },
+      editMessageId,
+    );
+    return;
+  }
+
+  const tfSec = user.preferred_tf || 60;
+  const marketFilter = overrideFilter || (user.preferred_market_filter as 'ALL' | 'OTC' | 'REAL') || 'ALL';
+  const config = getScannerConfig();
+
+  const quotaProgress = !quota.isPaid
+    ? mode === 'FUTURE'
+      ? `<code>${quota.futureUsedToday + 1}/${FREE_DAILY_LIMITS.FUTURE}</code> · <code>${(quota.futureRemaining ?? 1) - 1}</code> left after`
+      : `<code>${quota.liveUsedToday + 1}/${FREE_DAILY_LIMITS.LIVE}</code> · <code>${(quota.liveRemaining ?? 1) - 1}</code> left after`
+    : '<code>UNLIMITED PRO</code>';
+
+  const liveIcon = ce('live', '⚡', map);
+  const pulseIcon = ce('pulse', '📡', map);
+  const pairIcon = ce('pair', '🎯', map);
+
+  const frame1 =
+    lang === 'bn'
+      ? `${liveIcon} <b>কোয়ান্টাম স্ক্যানার চালু হচ্ছে...</b>\n<code>[███░░░░░░░] 30%</code> · ${escapeHtml(marketFilter)} মার্কেট ফিড\n📊 ${quotaProgress}`
+      : `${liveIcon} <b>Initializing Quantum Scanner...</b>\n<code>[███░░░░░░░] 30%</code> · Syncing ${escapeHtml(marketFilter)} feed\n📊 ${quotaProgress}`;
+
+  let statusMsgId = await animateTouchFrame(chatId, editMessageId, frame1);
+
+  try {
+    const { markets } = await fetchMarkets();
+    const byType = markets.filter((m) => (marketFilter === 'ALL' ? true : m.marketType === marketFilter));
+    const highPayout = byType.filter((m) => m.payout >= config.min_payout);
+    const pool = (highPayout.length > 0 ? highPayout : byType).sort((a, b) => b.payout - a.payout);
+    const target = mode === 'FUTURE' ? pool.slice(0, 18) : pool;
+    const symbols = target.map((m) => m.symbol);
+
+    const frame2 =
+      lang === 'bn'
+        ? `${pulseIcon} <b>${target.length}টি সেরা মার্কেট অ্যানালাইজ হচ্ছে...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · RSI · S/R · Patterns`
+        : `${pulseIcon} <b>Analyzing ${target.length} Top Markets...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · RSI · S/R · Patterns`;
+
+    const higherTf = tfSec >= 900 ? 3600 : tfSec >= 300 ? 900 : 300;
+    const [baseMap, htfMap, updatedStatusId] = await Promise.all([
+      fetchMultiCandles(symbols, tfSec, 100),
+      mode === 'FUTURE' ? fetchMultiCandles(symbols, higherTf, 60) : Promise.resolve(new Map()),
+      animateTouchFrame(chatId, statusMsgId, frame2),
+    ]);
+    statusMsgId = updatedStatusId ?? statusMsgId;
+
+    const analyses: MarketAnalysisDiagnostics[] = [];
+    for (const m of target) {
+      const data = baseMap.get(m.symbol);
+      if (!data) continue;
+      const htf = htfMap.get(m.symbol);
+      analyses.push(
+        analyzeMarketCandles({
+          market: m,
+          candles: data.candles,
+          precision: data.precision,
+          currentPrice: data.price,
+          tfSec,
+          config,
+          higherTfCandles: htf?.candles,
+        }),
+      );
+    }
+
+    analyses.sort(compareBestAnalysis);
+    const best = analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ?? null;
+    const againCallback = mode === 'FUTURE' ? 'TOOL:FUTURE' : overrideFilter ? `SCAN_AUTO:${overrideFilter}` : 'TOOL:AUTO';
+
+    if (!best || best.direction === 'NEUTRAL') {
+      const topDiag = analyses
+        .slice(0, 4)
+        .map((a) => `• <b>${escapeHtml(a.name)}</b> (<code>${a.payout}%</code>): Score <code>${a.score}</code> — <i>${escapeHtml(a.rejectionReasons[0] || 'Filtered')}</i>`)
+        .join('\n');
+      const msg =
+        lang === 'bn'
+          ? [
+              '<blockquote><b>⚠️ NO VALID SIGNAL</b>',
+              `🔍 <b>স্ক্যান করা হয়েছে:</b> <code>${analyses.length}</code> টি মার্কেট (<code>${escapeHtml(marketFilter)}</code> · <code>${escapeHtml(formatTimeframeLabel(tfSec).toUpperCase())}</code>)</blockquote>`,
+              '',
+              '<i>কোনো মার্কেট কোয়ালিটি থ্রেশহোল্ড পূরণ করেনি — নিরাপত্তার জন্য সিগন্যাল ফোর্স করা হয়নি।</i>',
+              '',
+              topDiag,
+            ].join('\n')
+          : [
+              '<blockquote><b>⚠️ NO VALID SIGNAL</b>',
+              `🔍 <b>Scanned:</b> <code>${analyses.length}</code> markets (<code>${escapeHtml(marketFilter)}</code> · <code>${escapeHtml(formatTimeframeLabel(tfSec).toUpperCase())}</code>)</blockquote>`,
+              '',
+              '<i>No market satisfied all quality gates — signal safely withheld.</i>',
+              '',
+              topDiag,
+            ].join('\n');
+
+      await sendOrEditMessage(
+        chatId,
+        msg,
+        {
+          inline_keyboard: [
+            [makeBtn('auto', lang === 'bn' ? 'আবার স্ক্যান করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
+            [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+          ],
+        },
+        statusMsgId,
+      );
+      return;
+    }
+
+    const frame3 =
+      lang === 'bn'
+        ? `${pairIcon} <b>#1 সেরা সেটআপ লক হয়েছে: ${escapeHtml(best.name)}</b>\n<code>[██████████] 100%</code> · HD চার্ট তৈরি হচ্ছে...`
+        : `${pairIcon} <b>#1 Setup Locked: ${escapeHtml(best.name)}</b>\n<code>[██████████] 100%</code> · Rendering HD Chart...`;
+    statusMsgId = await animateTouchFrame(chatId, statusMsgId, frame3);
+
+    await deliverQualifiedSignal({
+      chatId,
+      user,
+      best,
+      mode,
+      tfSec,
+      higherTf: mode === 'FUTURE' ? higherTf : undefined,
+      againCallback,
+    });
+
+    if (statusMsgId) {
+      void callTelegramApi('deleteMessage', { chat_id: chatId, message_id: statusMsgId });
+    }
+  } catch (err) {
+    if (statusMsgId) {
+      void callTelegramApi('deleteMessage', { chat_id: chatId, message_id: statusMsgId });
+    }
+    throw err;
+  }
+}
+
+async function runManualPairSignal(
+  chatId: number,
+  user: UserRow,
+  symbol: string,
+  editMessageId?: number,
+): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const quota = getUserDailyQuota(user);
+  if (quota.isSuspended) {
+    await sendMembershipGateMessage(chatId, user, lang, 'SUSPENDED', editMessageId);
+    return;
+  }
+  if (!quota.isPaid && (quota.liveRemaining ?? 0) <= 0) {
+    await sendMembershipGateMessage(chatId, user, lang, 'LIVE_LIMIT', editMessageId);
+    return;
+  }
+  if (!isNxeConfigured()) {
+    await sendOrEditMessage(
+      chatId,
+      lang === 'bn' ? '⚠️ <b>NXE_API_KEY সার্ভারে সেট করা নেই।</b>' : '⚠️ <b>NXE_API_KEY is not configured on the server.</b>',
+      { inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]] },
+      editMessageId,
+    );
+    return;
+  }
+
+  const { markets } = await fetchMarkets();
+  const market = markets.find((m) => m.symbol === symbol);
+  if (!market) {
+    await sendOrEditMessage(
+      chatId,
+      `Pair <code>${escapeHtml(symbol)}</code> not found.`,
+      { inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]] },
+      editMessageId,
+    );
+    return;
+  }
+
+  const quotaProgress = !quota.isPaid
+    ? `\n🆓 <code>${quota.liveUsedToday + 1}/${FREE_DAILY_LIMITS.LIVE}</code> · <code>${(quota.liveRemaining ?? 1) - 1}</code> left after`
+    : `\n${ce('crown', '👑', map)} <code>UNLIMITED PRO</code>`;
+
+  let statusMsgId = await animateTouchFrame(
+    chatId,
+    editMessageId,
+    `${ce('live', '⚡', map)} <b>Analyzing ${escapeHtml(market.name)}...</b>\n<code>[█████░░░░░] 50%</code> · Fetching live candles${quotaProgress}`,
+  );
+
+  try {
+    const tfSec = user.preferred_tf || 60;
+    const config = getScannerConfig();
+    const candleResp = await fetchCandles(symbol, tfSec, 120);
+    const analysis = analyzeMarketCandles({
+      market,
+      candles: candleResp.candles,
+      precision: candleResp.precision,
+      currentPrice: candleResp.price,
+      tfSec,
+      config,
+    });
+
+    if (!analysis.qualified || analysis.direction === 'NEUTRAL') {
+      const msg = [
+        `<blockquote><b>⚠️ NO VALID SIGNAL — ${escapeHtml(analysis.name)}</b>`,
+        `📊 <b>Score:</b> <code>${analysis.score}/100</code> (Min <code>${config.min_score}</code>) · <b>Payout:</b> <code>${analysis.payout}%</code></blockquote>`,
+        '',
+        `<i>Reason: ${escapeHtml(analysis.rejectionReasons.join(' · ') || 'No clear directional edge')}</i>`,
+      ].join('\n');
+
+      await sendOrEditMessage(
+        chatId,
+        msg,
+        {
+          inline_keyboard: [
+            [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', `ANALYZE_PAIR:${symbol}`, 'success', map)],
+            [makeBtn('live', lang === 'bn' ? 'Auto #1 Pair খুঁজুন' : 'Auto Detect #1 Pairs', '⚡', `SCAN_AUTO:${market.marketType}`, 'primary', map)],
+            [makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', `PAIRS:${market.marketType}:0`, 'primary', map)],
+            [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+          ],
+        },
+        statusMsgId,
+      );
+      return;
+    }
+
+    statusMsgId = await animateTouchFrame(
+      chatId,
+      statusMsgId,
+      `${ce('pair', '🎯', map)} <b>Confirmed Setup: ${escapeHtml(analysis.name)}</b>\n<code>[██████████] 100%</code> · Generating HD Chart...`,
+    );
+
+    await deliverQualifiedSignal({
+      chatId,
+      user,
+      best: analysis,
+      mode: 'MANUAL',
+      tfSec,
+      againCallback: `ANALYZE_PAIR:${symbol}`,
+    });
+
+    if (statusMsgId) {
+      void callTelegramApi('deleteMessage', { chat_id: chatId, message_id: statusMsgId });
+    }
+  } catch (err) {
+    if (statusMsgId) {
+      void callTelegramApi('deleteMessage', { chat_id: chatId, message_id: statusMsgId });
+    }
+    throw err;
+  }
+}
+
+function computeEmaForChart(values: number[], period: number): number[] {
+  if (values.length === 0) return [];
+  const k = 2 / (period + 1);
+  const out: number[] = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    out.push(values[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
+}
+
+function buildChannelInlineMarkup(): { inline_keyboard: TgInlineBtn[][] } | undefined {
+  const botUsername = botState.botUsername;
+  const map = getEmojiMap();
+  const rows: TgInlineBtn[][] = [];
+  if (botUsername) {
+    rows.push([
+      {
+        text: `${ce('brand', '💎', map).replace(/<[^>]+>/g, '')} Open ${botUsername ? '@' + botUsername : 'Signal Bot'}`,
+        url: `https://t.me/${botUsername}`,
+        style: 'success',
+      },
+    ]);
+  }
+  return rows.length > 0 ? { inline_keyboard: rows } : undefined;
+}
+
+async function sendTradeResultCard(
+  chatId: number,
+  sig: SignalRow,
+  lang: 'en' | 'bn',
+  replyToMessageId?: number,
+): Promise<void> {
+  const map = getEmojiMap();
+  const entryHHMM = new Date(sig.entry_candle_time * 1000).toISOString().slice(11, 16) + ' UTC';
+  const dirIcon =
+    sig.direction === 'CALL'
+      ? `${ce('call', '🟢', map)} CALL`
+      : `${ce('put', '🔴', map)} PUT`;
+
+  const outcomeShort: 'WIN' | 'LOSS' | 'DRAW' | 'MTG 1 WIN' =
+    sig.status === 'ACCURATE'
+      ? 'WIN'
+      : sig.status === 'MTG_1_ACCURATE'
+        ? 'MTG 1 WIN'
+        : sig.status === 'DRAW'
+          ? 'DRAW'
+          : 'LOSS';
+
+  const isWin = outcomeShort === 'WIN' || outcomeShort === 'MTG 1 WIN';
+  const winIcon = ce('win', '🏆', map);
+  const lossIcon = ce('loss', '💔', map);
+  const brandIcon = ce('brand', '💎', map);
+
+  const outcomeBanner =
+    outcomeShort === 'WIN'
+      ? `${winIcon}✨ <b>WIN</b> ✨${winIcon}`
+      : outcomeShort === 'MTG 1 WIN'
+        ? `${winIcon}✨ <b>MTG 1 WIN</b> ✨${winIcon}`
+        : outcomeShort === 'DRAW'
+          ? '⚖️ <b>DRAW</b> ⚖️'
+          : `${lossIcon} <b>LOSS</b> ${lossIcon}`;
+
+  const exitPrice = sig.mtg_1_price ?? sig.settlement_price ?? sig.reference_price;
+
+  const caption = [
+    '<b>🚩 TRADE RESULT</b>',
+    '',
+    `${ce('volatility', '📊', map)} <b>Asset:</b> <code>${escapeHtml(sig.market_name)}</code>`,
+    `${ce('pair', '🎯', map)} <b>Signal:</b> <b>${dirIcon}</b>`,
+    `${ce('clock', '🕒', map)} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
+    '',
+    `<blockquote>${outcomeBanner}`,
+    `📉 <b>Entry:</b> <code>${sig.reference_price.toFixed(sig.precision)}</code>`,
+    `📈 <b>Exit:</b> <code>${exitPrice.toFixed(sig.precision)}</code></blockquote>`,
+    '',
+    `${brandIcon} <b>TRADER EYASIN X PRO</b> · @tradereyasin7`,
+  ].join('\n');
+
+  let candles: Array<{ time: number; open: number; high: number; low: number; close: number }> = [];
+  try {
+    const resp = await fetchCandles(sig.market_symbol, sig.timeframe_sec, 60);
+    candles = resp.candles;
+  } catch {
+    candles = [];
+  }
+
+  const closes = candles.map((c) => c.close);
+  const ema9 = computeEmaForChart(closes, 9);
+  const ema21 = computeEmaForChart(closes, 21);
+
+  const svg = generateTradeResultScreenshotSvg({
+    marketName: sig.market_name,
+    direction: sig.direction,
+    timeframeLabel: sig.timeframe_label,
+    entryPrice: sig.reference_price,
+    exitPrice,
+    precision: sig.precision,
+    outcomeLabel: outcomeShort,
+    candles,
+    ema9,
+    ema21,
+    targetCandleTime: sig.mtg_1_used === 1 ? sig.expiry_candle_time + sig.timeframe_sec : sig.expiry_candle_time,
+    signalId: sig.id,
+  });
+
+  const pngBuffer = renderScreenshotPng(svg);
+  const isChannelSignal = Boolean(sig.channel_id);
+  const replyMarkup = isChannelSignal
+    ? buildChannelInlineMarkup()
+    : {
+        inline_keyboard: [
+          [makeBtn('live', lang === 'bn' ? 'পরের সেরা সিগন্যাল স্ক্যান' : 'Scan Next #1 Signal', '⚡', 'TOOL:AUTO', 'success', map)],
+          [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '➡️', 'TOOL:MENU', 'danger', map)],
+        ],
+      };
+
+  const effectId = !isChannelSignal && isWin ? TG_EFFECT_WIN_CONFETTI : undefined;
+
+  if (replyToMessageId && isWin && !isChannelSignal) {
+    reactTelegramMessage(chatId, replyToMessageId, '🎉');
+  }
+
+  const sent = await sendTelegramPhotoPng(
+    chatId,
+    pngBuffer,
+    `${sig.market_symbol}_RESULT_${sig.id}`,
+    caption,
+    replyMarkup,
+    replyToMessageId,
+    effectId,
+  );
+
+  if (!sent.ok) {
+    await sendOrEditMessage(chatId, caption, replyMarkup, undefined, effectId);
+  }
+
+  markSignalTelegramResultSent(sig.id);
+}
+
+async function handleCheckSingleSignal(chatId: number, user: UserRow, signalId: string): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  await verifySignalsForUser(user.telegram_id);
+  const sig = getSignalById(signalId);
+
+  if (!sig || sig.telegram_id !== user.telegram_id) {
+    await sendOrEditMessage(
+      chatId,
+      lang === 'bn' ? '⚠️ <b>সিগন্যাল রেকর্ড পাওয়া যায়নি।</b>' : '⚠️ <b>Signal record not found.</b>',
+      {
+        inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '➡️', 'TOOL:MENU', 'danger', map)]],
+      },
+    );
+    return;
+  }
+
+  if (sig.status !== 'PENDING_VERIFICATION') {
+    await sendTradeResultCard(chatId, sig, lang, sig.tg_message_id ?? undefined);
+    return;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const entryHHMM = new Date(sig.entry_candle_time * 1000).toISOString().slice(11, 16) + ' UTC';
+  const secsLeft = Math.max(0, sig.expiry_candle_time + sig.timeframe_sec - nowSec);
+  const waitText =
+    lang === 'bn'
+      ? `<blockquote>⏳ <b>${escapeHtml(sig.market_name)}</b> (<code>${sig.direction}</code> · <code>${entryHHMM}</code>)\nপ্রায় <code>${secsLeft}s</code> পর ক্যান্ডেল ক্লোজ হলে অটোমেটিক <b>WIN/LOSS</b> রেজাল্ট স্ক্রিনশট চলে আসবে।</blockquote>`
+      : `<blockquote>⏳ <b>${escapeHtml(sig.market_name)}</b> (<code>${sig.direction}</code> · <code>${entryHHMM}</code>)\nWait ~<code>${secsLeft}s</code> — the <b>WIN/LOSS</b> Trade Result screenshot will auto-post once settled.</blockquote>`;
+
+  await sendOrEditMessage(chatId, waitText, {
+    inline_keyboard: [
+      [makeBtn('checker', 'Refresh Result', '🔄', `CHECK_SIG:${sig.id}`, 'primary', map)],
+      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '➡️', 'TOOL:MENU', 'danger', map)],
+    ],
+  });
+}
+
+async function handlePairInsight(
+  chatId: number,
+  user: UserRow,
+  symbol?: string,
+  editMessageId?: number,
+): Promise<void> {
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  if (!isMembershipActive(user)) {
+    await sendMembershipGateMessage(chatId, user, lang, 'PRO_TOOL', editMessageId);
+    return;
+  }
+
+  const { markets } = await fetchMarkets();
+  if (!symbol) {
+    const topPairs = [...markets].sort((a, b) => b.payout - a.payout).slice(0, 10);
+    const keyboardRows: TgInlineBtn[][] = [];
+    for (let i = 0; i < topPairs.length; i += 2) {
+      const row: TgInlineBtn[] = topPairs.slice(i, i + 2).map((m) => ({
+        text: `${m.name} (${m.payout}%)`,
+        callback_data: `PAIR:${m.symbol}`,
+        style: m.payout >= 88 ? 'success' : 'primary',
+      }));
+      keyboardRows.push(row);
+    }
+    keyboardRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+    await sendOrEditMessage(
+      chatId,
+      lang === 'bn'
+        ? `<blockquote><b>${ce('pair', '🎯', map)} পেয়ার ইনসাইট</b>\n<i>বিশ্লেষণের জন্য একটি পেয়ার নির্বাচন করুন:</i></blockquote>`
+        : `<blockquote><b>${ce('pair', '🎯', map)} Pair Insight</b>\n<i>Select a pair for deep technical insight:</i></blockquote>`,
+      { inline_keyboard: keyboardRows },
+      editMessageId,
+    );
+    return;
+  }
+
+  const market = markets.find((m) => m.symbol === symbol);
+  if (!market) {
+    await sendOrEditMessage(
+      chatId,
+      `Pair <code>${escapeHtml(symbol)}</code> not found.`,
+      { inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]] },
+      editMessageId,
+    );
+    return;
+  }
+
+  const activeEditId = await animateTouchFrame(
+    chatId,
+    editMessageId,
+    `${ce('pair', '🎯', map)} <b>Inspecting ${escapeHtml(market.name)}...</b>\n<code>[██████░░░░] 65%</code>`,
+  );
+
+  const tfSec = user.preferred_tf || 60;
+  const config = getScannerConfig();
+  const candleResp = await fetchCandles(symbol, tfSec, 120);
+  const analysis = analyzeMarketCandles({
+    market,
+    candles: candleResp.candles,
+    precision: candleResp.precision,
+    currentPrice: candleResp.price,
+    tfSec,
+    config,
+  });
+
+  const caption = [
+    `<b>${ce('pair', '🎯', map)} PAIR INSIGHT — ${escapeHtml(analysis.name)}</b>`,
+    '',
+    `${ce('volatility', '📊', map)} <b>Direction:</b> <code>${analysis.direction}</code> · <b>Score:</b> <code>${analysis.score}/100</code>`,
+    `${ce('payout', '💰', map)} <b>Price:</b> <code>${analysis.price.toFixed(analysis.precision)}</code> · <b>Payout:</b> <code>${analysis.payout}%</code>`,
+    `${ce('results', '📈', map)} <b>Trend/MTF:</b> <code>${analysis.indicators.trendBias} / ${analysis.indicators.mtfTrend}</code> · <b>ADX:</b> <code>${analysis.indicators.adx14.toFixed(1)}</code>`,
+    `<blockquote>🕯 <b>Structure & Pattern:</b> ${escapeHtml(analysis.indicators.marketStructure.replace(/_/g, ' '))} · ${escapeHtml(analysis.indicators.patternDetected)}`,
+    `📉 <b>RSI/MACD/BB:</b> RSI ${analysis.indicators.rsi14.toFixed(1)} · BB ${(analysis.indicators.bbPercentB * 100).toFixed(0)}% · Vol ${analysis.indicators.volumeRatio.toFixed(2)}x`,
+    `📍 <b>S/R & Fib:</b> ${escapeHtml(analysis.indicators.srContext)} (${analysis.indicators.fibRetracePct}% Fib)`,
+    `🌐 <b>Macro & Psych:</b> ${escapeHtml(analysis.indicators.fundamentalNote)} · ${escapeHtml(analysis.indicators.psychologyState)}</blockquote>`,
+    `✅ <b>Qualified:</b> <code>${analysis.qualified ? 'YES' : `NO (${analysis.rejectionReasons[0] || 'Filtered'})`}</code>`,
+  ].join('\n');
+
+  const backMarkup: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
+  };
+
+  if (analysis.direction !== 'NEUTRAL') {
+    const svg = buildSignalScreenshot(analysis, `INS-${crypto.randomBytes(3).toString('hex').toUpperCase()}`, Math.floor(Date.now() / 1000));
+    const pngBuffer = renderScreenshotPng(svg);
+    if (activeEditId) {
+      void callTelegramApi('deleteMessage', { chat_id: chatId, message_id: activeEditId });
+    }
+    const sent = await sendTelegramPhotoPng(chatId, pngBuffer, `${analysis.symbol}_INSIGHT`, caption, backMarkup);
+    if (sent.ok) return;
+  }
+
+  await sendOrEditMessage(chatId, caption, backMarkup, activeEditId);
+}
+
+async function dispatchTool(chatId: number, user: UserRow, tool: string, editMessageId?: number): Promise<void> {
+  const tgId = user.telegram_id;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const menuBtn: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
+  };
+
+  if (tool === 'MENU') {
+    await sendToolsMenu(chatId, lang, false, user, editMessageId);
+    return;
+  }
+
+  if (tool === 'PLANS') {
+    await sendMembershipGateMessage(chatId, user, lang, undefined, editMessageId);
+    return;
+  }
+
+  if (tool === 'ADMIN') {
+    if (!isBotOwner(tgId)) {
+      await sendToolsMenu(chatId, lang, false, user, editMessageId);
+      return;
+    }
+    await sendAdminDashboard(chatId, user, editMessageId);
+    return;
+  }
+
+  if (tool === 'EMOJIS') {
+    if (!isBotOwner(tgId)) {
+      await sendToolsMenu(chatId, lang, false, user, editMessageId);
+      return;
+    }
+    await sendEmojiStudioMenu(chatId, user, editMessageId);
+    return;
+  }
+
+  if (tool === 'LIVE') {
+    await sendLiveMarketTypeMenu(chatId, user, editMessageId);
+    return;
+  }
+
+  if (tool === 'AUTO') {
+    await runBotScanner(chatId, user, 'AUTO', undefined, editMessageId);
+    return;
+  }
+
+  if (tool === 'FUTURE') {
+    await runBotScanner(chatId, user, 'FUTURE', undefined, editMessageId);
+    return;
+  }
+
+  if (tool === 'CHECKER') {
+    const activeEditId = await animateTouchFrame(
+      chatId,
+      editMessageId,
+      lang === 'bn'
+        ? `${ce('checker', '🔍', map)} <b>সিগন্যাল রেজাল্ট যাচাই হচ্ছে...</b>\n<code>[██████░░░░] 60%</code>`
+        : `${ce('checker', '🔍', map)} <b>Verifying Signal Outcomes...</b>\n<code>[██████░░░░] 60%</code>`,
+    );
+    const res = await verifySignalsForUser(tgId);
+    const stats = getUserStats(tgId);
+    const lines = [
+      `<blockquote><b>${ce('checker', '🔍', map)} SIGNAL OUTCOME CHECKER</b>`,
+      `✨ <b>Newly Verified:</b> <code>${res.verifiedCount}</code></blockquote>`,
+      ...(res.results.length > 0
+        ? res.results.map((r) => `• <b>${escapeHtml(r.market_name)}</b> (<code>${r.direction}</code>) → <code>${r.status}</code>`)
+        : ['<i>No pending signals finished right now.</i>']),
+      '',
+      `${ce('volatility', '📊', map)} <b>Total:</b> <code>${stats.totalSignals}</code> · <b>Win:</b> <code>${stats.verifiedAccurate}</code> · <b>MTG 1:</b> <code>${stats.mtg1Accurate}</code> · <b>Loss:</b> <code>${stats.verifiedUnsuccessful}</code>`,
+      `${ce('perf', '🏆', map)} <b>Accuracy:</b> <code>${stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}</code>`,
+    ];
+    await sendOrEditMessage(chatId, lines.join('\n'), menuBtn, activeEditId);
+    return;
+  }
+
+  if (tool === 'VOLATILITY') {
+    if (!isMembershipActive(user)) {
+      await sendMembershipGateMessage(chatId, user, lang, 'PRO_TOOL', editMessageId);
+      return;
+    }
+    const activeEditId = await animateTouchFrame(
+      chatId,
+      editMessageId,
+      `${ce('volatility', '📊', map)} <b>Scanning Volatility Leaders...</b>\n<code>[██████░░░░] 60%</code>`,
+    );
+    const { markets } = await fetchMarkets();
+    const sample = markets.slice(0, 15);
+    const tfSec = user.preferred_tf || 60;
+    const cfg = getScannerConfig();
+    const multiMap = await fetchMultiCandles(sample.map((m) => m.symbol), tfSec, 80);
+    const list = sample
+      .map((m) => {
+        const d = multiMap.get(m.symbol);
+        return d ? analyzeMarketCandles({ market: m, candles: d.candles, precision: d.precision, currentPrice: d.price, tfSec, config: cfg }) : null;
+      })
+      .filter((x): x is MarketAnalysisDiagnostics => x !== null)
+      .sort((a, b) => b.indicators.atrRatio - a.indicators.atrRatio)
+      .slice(0, 8);
+
+    const lines = [
+      `<blockquote><b>${ce('volatility', '📊', map)} VOLATILITY SCANNER (${escapeHtml(formatTimeframeLabel(tfSec).toUpperCase())})</b></blockquote>`,
+      ...list.map(
+        (a) =>
+          `• <b>${escapeHtml(a.name)}</b>: ATR <code>${a.indicators.atrRatio.toFixed(2)}x</code> · BB <code>${a.indicators.bbWidthPct.toFixed(3)}%</code> · <code>${a.payout}%</code>`,
+      ),
+    ];
+    await sendOrEditMessage(chatId, lines.join('\n'), menuBtn, activeEditId);
+    return;
+  }
+
+  if (tool === 'PULSE') {
+    if (!isMembershipActive(user)) {
+      await sendMembershipGateMessage(chatId, user, lang, 'PRO_TOOL', editMessageId);
+      return;
+    }
+    const activeEditId = await animateTouchFrame(
+      chatId,
+      editMessageId,
+      `${ce('pulse', '📡', map)} <b>Measuring Market Pulse...</b>\n<code>[██████░░░░] 60%</code>`,
+    );
+    const { markets } = await fetchMarkets();
+    const sample = markets.slice(0, 15);
+    const tfSec = user.preferred_tf || 60;
+    const cfg = getScannerConfig();
+    const multiMap = await fetchMultiCandles(sample.map((m) => m.symbol), tfSec, 80);
+    let bull = 0;
+    let bear = 0;
+    let range = 0;
+    for (const m of sample) {
+      const d = multiMap.get(m.symbol);
+      if (!d) continue;
+      const a = analyzeMarketCandles({ market: m, candles: d.candles, precision: d.precision, currentPrice: d.price, tfSec, config: cfg });
+      if (a.indicators.trendBias === 'BULLISH') bull += 1;
+      else if (a.indicators.trendBias === 'BEARISH') bear += 1;
+      else range += 1;
+    }
+    await sendOrEditMessage(
+      chatId,
+      [
+        `<blockquote><b>${ce('pulse', '📡', map)} MARKET PULSE (${escapeHtml(formatTimeframeLabel(tfSec).toUpperCase())})</b>`,
+        `${ce('call', '🟢', map)} <b>Bullish:</b> <code>${bull}</code> · ${ce('put', '🔴', map)} <b>Bearish:</b> <code>${bear}</code> · ⚪ <b>Ranging:</b> <code>${range}</code>`,
+        `${ce('volatility', '📊', map)} <b>Sampled:</b> <code>${bull + bear + range}</code> markets</blockquote>`,
+      ].join('\n'),
+      menuBtn,
+      activeEditId,
+    );
+    return;
+  }
+
+  if (tool === 'PAIR') {
+    await handlePairInsight(chatId, user, undefined, editMessageId);
+    return;
+  }
+
+  if (tool === 'PAYOUTS') {
+    const activeEditId = await animateTouchFrame(
+      chatId,
+      editMessageId,
+      `${ce('payout', '💰', map)} <b>Loading Top Live Payouts...</b>\n<code>[██████░░░░] 60%</code>`,
+    );
+    const { markets } = await fetchMarkets();
+    const top = [...markets].sort((a, b) => b.payout - a.payout).slice(0, 15);
+    const lines = [
+      `<blockquote><b>${ce('payout', '💰', map)} LIVE PAYOUTS (${markets.length} Active Pairs)</b></blockquote>`,
+      ...top.map((m) => `• <b>${escapeHtml(m.name)}</b> (<code>${m.marketType}</code>) — <code>${m.payout}%</code>`),
+    ];
+    await sendOrEditMessage(chatId, lines.join('\n'), menuBtn, activeEditId);
+    return;
+  }
+
+  if (tool === 'RESULTS' || tool === 'PERF') {
+    const activeEditId = await animateTouchFrame(
+      chatId,
+      editMessageId,
+      lang === 'bn'
+        ? `${ce('results', '📈', map)} <b>আপনার পারফরম্যান্স ও রেজাল্ট লোড হচ্ছে...</b>`
+        : `${ce('results', '📈', map)} <b>Loading Performance &amp; Results...</b>`,
+    );
+    await verifySignalsForUser(tgId);
+    const freshUser = getUserByTelegramId(tgId) || user;
+    const quota = getUserDailyQuota(freshUser);
+    const stats = getUserStats(tgId);
+    const recent = getUserSignals(tgId, 4);
+    const expiry = freshUser.membership_expires_at
+      ? new Date(freshUser.membership_expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+      : 'None';
+
+    const displayUser = freshUser.username ? `@${freshUser.username}` : freshUser.first_name || tgId;
+    const lines = [
+      `<blockquote><b>${ce('results', '📈', map)} TRADER EYASIN X PRO — RESULTS</b>`,
+      `👤 <b>User:</b> ${escapeHtml(displayUser)} (<code>${escapeHtml(tgId)}</code>)`,
+      `${ce('crown', '👑', map)} <b>Plan:</b> <code>${escapeHtml(freshUser.membership_plan === 'NONE' ? 'FREE' : freshUser.membership_plan)}</code> · <code>${escapeHtml(freshUser.membership_status)}</code>`,
+      ...(quota.isPaid
+        ? [`⏳ <b>Expiry:</b> <code>${escapeHtml(expiry)}</code> (<code>UNLIMITED</code>)`]
+        : [`🆓 <b>Today Quota:</b> Live <code>${quota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${quota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`]),
+      '</blockquote>',
+      '',
+      `${ce('volatility', '📊', map)} <b>Total Signals:</b> <code>${stats.totalSignals}</code>`,
+      `${ce('win', '🏆', map)} <b>Win:</b> <code>${stats.verifiedAccurate}</code> · ${ce('loss', '💔', map)} <b>Loss:</b> <code>${stats.verifiedUnsuccessful}</code> · ⚖️ <b>Draw:</b> <code>${stats.drawSignals}</code>`,
+      `${ce('pair', '🎯', map)} <b>Accuracy:</b> <code>${stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}</code>`,
+      `${ce('shield', '🛡', map)} <b>MTG 1:</b> <code>${stats.mtg1Accurate}/${stats.mtg1Total}</code> (<code>${stats.mtg1AccuracyPct !== null ? `${stats.mtg1AccuracyPct}%` : '—'}</code>)`,
+      `${ce('live', '⚡', map)} <b>Sure Shot:</b> <code>${stats.sureShotAccurate}/${stats.sureShotTotal}</code> (<code>${stats.sureShotAccuracyPct !== null ? `${stats.sureShotAccuracyPct}%` : '—'}</code>)`,
+      ...(recent.length > 0
+        ? [
+            '',
+            '<b>🕒 Recent Signals:</b>',
+            ...recent.map((r) => `• <b>${escapeHtml(r.market_name)}</b> <code>${r.direction}</code> → <code>${r.status}</code>`),
+          ]
+        : []),
+      '',
+      '👨🏻‍💻 <b>CONTRACT DEVELOPER:</b> @tradereyasin7',
+    ];
+    await sendOrEditMessage(chatId, lines.join('\n'), menuBtn, activeEditId);
+    return;
+  }
+
+  if (tool === 'SETTINGS') {
+    await sendSettingsMenu(chatId, user, editMessageId);
+  }
+}
+
+// ============================================================================
+// OWNER-ONLY TELEGRAM ADMIN PANEL (completely hidden from non-owners)
+// ============================================================================
+
+async function sendAdminDashboard(chatId: number, user: UserRow, editMessageId?: number): Promise<void> {
+  if (!isBotOwner(user.telegram_id)) return;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const summary = getPlatformSummary();
+  const cfg = getScannerConfig();
+  const settled = summary.totalWins + summary.totalLosses;
+  const winRate = settled > 0 ? `${((summary.totalWins / settled) * 100).toFixed(1)}%` : '—';
+
+  const channels = listSignalChannels();
+  const activeChannels = channels.filter((c) => c.is_admin === 1 && c.enabled === 1).length;
+
+  const text =
+    lang === 'bn'
+      ? [
+          `<blockquote><b>🛡 ওনার এডমিন প্যানেল — TRADER EYASIN X PRO</b>`,
+          `👑 <b>Owner TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code></blockquote>`,
+          '',
+          `👥 <b>মোট ইউজার:</b> <code>${summary.totalUsers}</code> · <b>PRO Active:</b> <code>${summary.activeProUsers}</code> · <b>Suspended:</b> <code>${summary.suspendedUsers}</code>`,
+          `📢 <b>Channel Auto Signal:</b> <code>${activeChannels} Active</code> / <code>${channels.length} Total</code>`,
+          `💳 <b>Pending Payments:</b> <code>${summary.pendingPayments}</code>`,
+          `📊 <b>মোট সিগন্যাল:</b> <code>${summary.totalSignals}</code> · <b>W/L:</b> <code>${summary.totalWins}W - ${summary.totalLosses}L</code> (<code>${winRate}</code>)`,
+          `⚙️ <b>স্ক্যানার রুলস:</b> Score ≥ <code>${cfg.min_score}</code> · Payout ≥ <code>${cfg.min_payout}%</code> · MTG1: <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code>`,
+          '',
+          '<i>⚡ কুইক কমান্ড: /addchannel @username · /activate &lt;tg_id&gt; WEEKLY|MONTHLY</i>',
+        ].join('\n')
+      : [
+          `<blockquote><b>🛡 Owner Admin Panel — TRADER EYASIN X PRO</b>`,
+          `👑 <b>Owner TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code></blockquote>`,
+          '',
+          `👥 <b>Total Users:</b> <code>${summary.totalUsers}</code> · <b>Active PRO:</b> <code>${summary.activeProUsers}</code> · <b>Suspended:</b> <code>${summary.suspendedUsers}</code>`,
+          `📢 <b>Channel Auto Signal:</b> <code>${activeChannels} Active</code> / <code>${channels.length} Total</code>`,
+          `💳 <b>Pending Payments:</b> <code>${summary.pendingPayments}</code>`,
+          `📊 <b>Total Signals:</b> <code>${summary.totalSignals}</code> · <b>W/L:</b> <code>${summary.totalWins}W - ${summary.totalLosses}L</code> (<code>${winRate}</code>)`,
+          `⚙️ <b>Scanner Rules:</b> Score ≥ <code>${cfg.min_score}</code> · Payout ≥ <code>${cfg.min_payout}%</code> · MTG1: <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code>`,
+          '',
+          '<i>⚡ Shortcuts: /addchannel @username · /activate &lt;tg_id&gt; WEEKLY|MONTHLY</i>',
+        ].join('\n');
+
+  const markup: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: [
+      [
+        makeBtn(
+          'auto',
+          lang === 'bn'
+            ? `চ্যানেল অটো সিগন্যাল (${activeChannels}/${channels.length})`
+            : `Channel Auto Signal (${activeChannels}/${channels.length})`,
+          '📢',
+          'ADMIN:CHANNELS',
+          activeChannels > 0 ? 'success' : 'primary',
+          map,
+        ),
+      ],
+      [
+        makeBtn(
+          'payout',
+          lang === 'bn'
+            ? `পেমেন্ট রিকোয়েস্ট (${summary.pendingPayments})`
+            : `Pending Payments (${summary.pendingPayments})`,
+          '💳',
+          'ADMIN:PAYS:0',
+          summary.pendingPayments > 0 ? 'success' : 'primary',
+          map,
+        ),
+      ],
+      [
+        makeBtn('results', lang === 'bn' ? 'ইউজার ম্যানেজার' : 'Users Manager', '👥', 'ADMIN:USERS:0', 'primary', map),
+        makeBtn('settings', lang === 'bn' ? 'কোয়ালিটি রুলস' : 'Scanner Rules', '⚙️', 'ADMIN:CFG', 'primary', map),
+      ],
+      [
+        makeBtn('brand', lang === 'bn' ? 'Premium Emoji স্টুডিও' : 'Premium Emoji Studio', '✨', 'TOOL:EMOJIS', 'success', map),
+      ],
+      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+    ],
+  };
+
+  await sendOrEditMessage(chatId, text, markup, editMessageId);
+}
+
+async function sendAdminPayments(chatId: number, user: UserRow, page = 0, editMessageId?: number): Promise<void> {
+  if (!isBotOwner(user.telegram_id)) return;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const all = adminListPaymentRecords(150);
+  const pending = all.filter((p) => p.status === 'PENDING_VERIFICATION');
+
+  const pageSize = 4;
+  const totalPages = Math.max(1, Math.ceil(pending.length / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = pending.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
+  const lines: string[] = [
+    `<blockquote><b>💳 ${lang === 'bn' ? 'পেন্ডিং পেমেন্ট রিকোয়েস্ট' : 'Pending Payment Requests'} (${pending.length})</b>`,
+    `📄 <b>Page:</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
+    '',
+  ];
+
+  const rows: TgInlineBtn[][] = [];
+  if (slice.length === 0) {
+    lines.push(lang === 'bn' ? '✅ <i>কোনো পেন্ডিং পেমেন্ট রিকোয়েস্ট নেই।</i>' : '✅ <i>No pending payment requests right now.</i>');
+    const recent = all.slice(0, 4);
+    if (recent.length > 0) {
+      lines.push('', '<b>🕒 Recent Processed:</b>');
+      for (const r of recent) {
+        lines.push(`• #${r.id} · <code>${escapeHtml(r.telegram_id)}</code> · <code>${r.plan}</code> ($${r.amount_usd}) → <code>${r.status}</code>`);
+      }
+    }
+  } else {
+    for (const p of slice) {
+      const uname = p.username ? `@${p.username}` : p.first_name || p.telegram_id;
+      lines.push(
+        `• <b>#${p.id}</b> · ${escapeHtml(uname)} (<code>${escapeHtml(p.telegram_id)}</code>) — <b>${p.plan}</b> (<code>$${p.amount_usd}</code>)${p.reference_code ? ` · Ref: <code>${escapeHtml(p.reference_code)}</code>` : ''}`,
+      );
+      rows.push([
+        {
+          text: `✅ Approve #${p.id} (${p.plan})`,
+          callback_data: `ADMIN:PAY_OK:${p.id}`,
+          style: 'success',
+        },
+        {
+          text: `❌ Reject #${p.id}`,
+          callback_data: `ADMIN:PAY_NO:${p.id}`,
+          style: 'danger',
+        },
+      ]);
+    }
+  }
+
+  const nav: TgInlineBtn[] = [];
+  if (safePage > 0) nav.push({ text: '⬅️ Prev', callback_data: `ADMIN:PAYS:${safePage - 1}`, style: 'primary' });
+  if (safePage < totalPages - 1) nav.push({ text: 'Next ➡️', callback_data: `ADMIN:PAYS:${safePage + 1}`, style: 'primary' });
+  if (nav.length > 0) rows.push(nav);
+
+  rows.push([makeBtn('back', lang === 'bn' ? 'এডমিন প্যানেল' : 'Admin Panel', '⬅️', 'ADMIN:HOME', 'danger', map)]);
+  await sendOrEditMessage(chatId, lines.join('\n'), { inline_keyboard: rows }, editMessageId);
+}
+
+async function sendAdminUsers(chatId: number, user: UserRow, page = 0, editMessageId?: number): Promise<void> {
+  if (!isBotOwner(user.telegram_id)) return;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const users = adminSearchUsers('', 'ALL');
+  const pageSize = 8;
+  const totalPages = Math.max(1, Math.ceil(users.length / pageSize));
+  const safePage = Math.max(0, Math.min(totalPages - 1, page));
+  const slice = users.slice(safePage * pageSize, (safePage + 1) * pageSize);
+
+  const lines = [
+    `<blockquote><b>👥 ${lang === 'bn' ? 'ইউজার ম্যানেজার' : 'Users Manager'} (${users.length})</b>`,
+    `📄 <b>Page:</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
+    '',
+    lang === 'bn' ? '👇 <i>যেকোনো ইউজার ট্যাপ করে প্ল্যান পরিবর্তন / অ্যাক্টিভেট করুন:</i>' : '👇 <i>Tap any user to activate, extend, or suspend:</i>',
+  ];
+
+  const rows: TgInlineBtn[][] = [];
+  for (let i = 0; i < slice.length; i += 2) {
+    const pair = slice.slice(i, i + 2).map((u) => {
+      const active = isMembershipActive(u);
+      const badge = u.membership_status === 'SUSPENDED' ? '🚫' : active ? '👑' : '🆓';
+      const label = u.username ? `@${u.username}` : u.first_name || u.telegram_id;
+      return {
+        text: `${badge} ${label.slice(0, 18)}`,
+        callback_data: `ADMIN:USER:${u.telegram_id}`,
+        style: u.membership_status === 'SUSPENDED' ? ('danger' as const) : active ? ('success' as const) : ('primary' as const),
+      };
+    });
+    rows.push(pair);
+  }
+
+  const nav: TgInlineBtn[] = [];
+  if (safePage > 0) nav.push({ text: '⬅️ Prev', callback_data: `ADMIN:USERS:${safePage - 1}`, style: 'primary' });
+  if (safePage < totalPages - 1) nav.push({ text: 'Next ➡️', callback_data: `ADMIN:USERS:${safePage + 1}`, style: 'primary' });
+  if (nav.length > 0) rows.push(nav);
+
+  rows.push([makeBtn('back', lang === 'bn' ? 'এডমিন প্যানেল' : 'Admin Panel', '⬅️', 'ADMIN:HOME', 'danger', map)]);
+  await sendOrEditMessage(chatId, lines.join('\n'), { inline_keyboard: rows }, editMessageId);
+}
+
+async function sendAdminUserDetail(
+  chatId: number,
+  ownerUser: UserRow,
+  targetTgId: string,
+  editMessageId?: number,
+): Promise<void> {
+  if (!isBotOwner(ownerUser.telegram_id)) return;
+  const lang: 'en' | 'bn' = ownerUser.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const target = getUserByTelegramId(targetTgId);
+  if (!target) {
+    await sendAdminUsers(chatId, ownerUser, 0, editMessageId);
+    return;
+  }
+
+  const stats = getUserStats(target.telegram_id);
+  const quota = getUserDailyQuota(target);
+  const uname = target.username ? `@${target.username}` : target.first_name || target.telegram_id;
+  const expiry = target.membership_expires_at
+    ? new Date(target.membership_expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+    : 'None';
+
+  const lines = [
+    `<blockquote><b>👤 User Details — ${escapeHtml(uname)}</b>`,
+    `🆔 <b>TG ID:</b> <code>${escapeHtml(target.telegram_id)}</code>`,
+    `👑 <b>Plan:</b> <code>${escapeHtml(target.membership_plan)}</code> · <b>Status:</b> <code>${escapeHtml(target.membership_status)}</code>`,
+    `⏳ <b>Expiry:</b> <code>${escapeHtml(expiry)}</code></blockquote>`,
+    '',
+    `📊 <b>Signals:</b> <code>${stats.totalSignals}</code> · <b>W/L:</b> <code>${stats.verifiedAccurate + stats.mtg1Accurate}W - ${stats.verifiedUnsuccessful}L</code> (<code>${stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}</code>)`,
+    quota.isPaid
+      ? '✨ <b>Access:</b> <code>UNLIMITED PRO</code>'
+      : `🆓 <b>Today Left:</b> Live <code>${quota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${quota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`,
+  ];
+
+  const rows: TgInlineBtn[][] = [
+    [
+      { text: '✅ Activate Weekly (7d)', callback_data: `ADMIN:ACT:${target.telegram_id}:WEEKLY`, style: 'primary' },
+      { text: '👑 Activate Monthly (30d)', callback_data: `ADMIN:ACT:${target.telegram_id}:MONTHLY`, style: 'success' },
+    ],
+    [
+      { text: '⏳ Extend +7 Days', callback_data: `ADMIN:EXT:${target.telegram_id}:7`, style: 'success' },
+      { text: '🔄 Set Free Plan', callback_data: `ADMIN:FREE:${target.telegram_id}`, style: 'primary' },
+    ],
+    [
+      { text: '🚫 Suspend User', callback_data: `ADMIN:SUSP:${target.telegram_id}`, style: 'danger' },
+      makeBtn('back', lang === 'bn' ? 'ইউজার লিস্ট' : 'Back to Users', '⬅️', 'ADMIN:USERS:0', 'primary', map),
+    ],
+    [makeBtn('shield', lang === 'bn' ? 'এডমিন হোম' : 'Admin Home', '🛡', 'ADMIN:HOME', 'danger', map)],
+  ];
+
+  await sendOrEditMessage(chatId, lines.join('\n'), { inline_keyboard: rows }, editMessageId);
+}
+
+async function sendAdminScannerConfig(chatId: number, user: UserRow, editMessageId?: number): Promise<void> {
+  if (!isBotOwner(user.telegram_id)) return;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const cfg = getScannerConfig();
+
+  const text = [
+    `<blockquote><b>⚙️ ${lang === 'bn' ? 'স্ক্যানার কোয়ালিটি রুলস' : 'Scanner Quality Rules'}</b>`,
+    `🎯 <b>Min Score:</b> <code>${cfg.min_score}/100</code> · <b>Sure Shot:</b> <code>${cfg.sure_shot_min_score}/100</code>`,
+    `💰 <b>Min Payout:</b> <code>${cfg.min_payout}%</code> · <b>MTG 1:</b> <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code></blockquote>`,
+    '',
+    '👇 <i>Tap any setting below to update live:</i>',
+  ].join('\n');
+
+  const rows: TgInlineBtn[][] = [
+    [
+      { text: cfg.min_score === 68 ? '✓ Score 68' : 'Score 68', callback_data: 'ADMIN:CFG_SET:min_score:68', style: cfg.min_score === 68 ? 'success' : 'primary' },
+      { text: cfg.min_score === 72 ? '✓ Score 72' : 'Score 72', callback_data: 'ADMIN:CFG_SET:min_score:72', style: cfg.min_score === 72 ? 'success' : 'primary' },
+      { text: cfg.min_score === 76 ? '✓ Score 76' : 'Score 76', callback_data: 'ADMIN:CFG_SET:min_score:76', style: cfg.min_score === 76 ? 'success' : 'primary' },
+      { text: cfg.min_score === 80 ? '✓ Score 80' : 'Score 80', callback_data: 'ADMIN:CFG_SET:min_score:80', style: cfg.min_score === 80 ? 'success' : 'primary' },
+    ],
+    [
+      { text: cfg.min_payout === 75 ? '✓ Payout 75%' : 'Payout 75%', callback_data: 'ADMIN:CFG_SET:min_payout:75', style: cfg.min_payout === 75 ? 'success' : 'primary' },
+      { text: cfg.min_payout === 80 ? '✓ Payout 80%' : 'Payout 80%', callback_data: 'ADMIN:CFG_SET:min_payout:80', style: cfg.min_payout === 80 ? 'success' : 'primary' },
+      { text: cfg.min_payout === 85 ? '✓ Payout 85%' : 'Payout 85%', callback_data: 'ADMIN:CFG_SET:min_payout:85', style: cfg.min_payout === 85 ? 'success' : 'primary' },
+    ],
+    [
+      { text: cfg.allow_mtg1 ? '✓ MTG 1: ON' : 'MTG 1: ON', callback_data: 'ADMIN:CFG_SET:allow_mtg1:1', style: cfg.allow_mtg1 ? 'success' : 'primary' },
+      { text: !cfg.allow_mtg1 ? '✓ MTG 1: OFF' : 'MTG 1: OFF', callback_data: 'ADMIN:CFG_SET:allow_mtg1:0', style: !cfg.allow_mtg1 ? 'danger' : 'primary' },
+    ],
+    [makeBtn('back', lang === 'bn' ? 'এডমিন প্যানেল' : 'Admin Panel', '⬅️', 'ADMIN:HOME', 'danger', map)],
+  ];
+
+  await sendOrEditMessage(chatId, text, { inline_keyboard: rows }, editMessageId);
+}
+
+// ============================================================================
+// CHANNEL AUTO SIGNAL ENGINE & ADMIN MANAGEMENT
+// ============================================================================
+
+function ensureChannelSystemUser(): void {
+  upsertTelegramUser({
+    telegram_id: 'CHANNEL_AUTO',
+    username: 'channel_broadcast',
+    first_name: 'Channel Auto Broadcast',
+  });
+}
+
+function buildChannelWelcomeText(ch: SignalChannelRow): string {
+  const map = getEmojiMap();
+  const brandIcon = ce('brand', '💎', map);
+  const autoIcon = ce('auto', '🤖', map);
+  const clockIcon = ce('clock', '🕒', map);
+  const shieldIcon = ce('shield', '🛡', map);
+  const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
+
+  return [
+    `<b>${brandIcon} TRADER EYASIN X PRO — CHANNEL AUTO SIGNAL ACTIVATED!</b>`,
+    '',
+    `<blockquote>${autoIcon} <b>Channel:</b> ${escapeHtml(ch.title)}`,
+    `✅ <b>Status:</b> <code>LIVE AUTO SIGNAL ON</code>`,
+    `${clockIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(ch.market_filter)}</code> · Every <code>${ch.interval_min}m</code>`,
+    `${shieldIcon} <b>MTG:</b> <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct Only'}</code> · <b>Auto Results:</b> <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
+    '',
+    '📡 <i>Qualified high-probability #1 setups and verified WIN/LOSS screenshots will auto-post here 24/7.</i>',
+    '👨🏻‍💻 <b>Developer:</b> @tradereyasin7',
+  ].join('\n');
+}
+
+function buildChannelSignalCaption(
+  best: MarketAnalysisDiagnostics,
+  ch: SignalChannelRow,
+  entryTimeSec: number,
+  signalId: string,
+): string {
+  const map = getEmojiMap();
+  const brandIcon = ce('brand', '💎', map);
+  const crownIcon = ce('crown', '👑', map);
+  const volIcon = ce('volatility', '📊', map);
+  const pairIcon = ce('pair', '🎯', map);
+  const resIcon = ce('results', '📈', map);
+  const payIcon = ce('payout', '💰', map);
+  const clockIcon = ce('clock', '🕒', map);
+  const shieldIcon = ce('shield', '🛡', map);
+  const dirIcon =
+    best.direction === 'CALL'
+      ? `${ce('call', '🟢', map)} CALL ▲`
+      : `${ce('put', '🔴', map)} PUT ▼`;
+
+  const entryHHMM = new Date(entryTimeSec * 1000).toISOString().slice(11, 16) + ' UTC';
+  const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
+  const analysisNote = `${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)} · MTF ${best.indicators.mtfTrend} · ${best.indicators.srContext}${fibNote}`;
+  const mtgLabel = ch.allow_mtg ? '1-Step MTG' : 'Direct Only';
+
+  return [
+    `<b>${brandIcon} TRADER EYASIN X PRO · CHANNEL AUTO SIGNAL</b>`,
+    '',
+    `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
+    `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
+    `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
+    `✅ <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
+    `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
+    `⏱ <b>Timeframe:</b> <code>${escapeHtml(best.timeframeLabel.toUpperCase())}</code>`,
+    `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
+    `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
+    '',
+    `<blockquote>💡 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
+    `${crownIcon} <b>Channel Broadcast:</b> <code>AUTO 24/7</code>`,
+    '👨🏻‍💻 <b>Developer:</b> @tradereyasin7',
+  ].join('\n');
+}
+
+async function deliverChannelSignal(
+  ch: SignalChannelRow,
+  best: MarketAnalysisDiagnostics,
+): Promise<{ ok: boolean; signalId?: string; error?: string }> {
+  if (best.direction === 'NEUTRAL') {
+    return { ok: false, error: 'Neutral direction' };
+  }
+  ensureChannelSystemUser();
+
+  const numericChatId = Number(ch.chat_id);
+  if (!Number.isFinite(numericChatId)) {
+    return { ok: false, error: 'Invalid channel chat ID' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const entryTime = best.freshness.latestCandleTime || nowSec;
+  const signalId = `CH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const svg = buildSignalScreenshot(best, signalId, entryTime);
+  const pngBuffer = renderScreenshotPng(svg);
+
+  const caption = buildChannelSignalCaption(best, ch, entryTime, signalId);
+  const markup = buildChannelInlineMarkup();
+
+  const sentPhoto = await sendTelegramPhotoPng(
+    numericChatId,
+    pngBuffer,
+    `${best.symbol}_${signalId}`,
+    caption,
+    markup,
+  );
+
+  let sentMsgId = sentPhoto.messageId;
+  if (!sentPhoto.ok) {
+    const fallback = await sendOrEditMessage(numericChatId, caption, markup);
+    if (!fallback?.message_id) {
+      const errMsg = 'Failed to post to channel — check bot admin & Post Messages permission';
+      markChannelError(ch.chat_id, errMsg);
+      return { ok: false, error: errMsg };
+    }
+    sentMsgId = fallback.message_id;
+  }
+
+  insertSignal({
+    id: signalId,
+    telegram_id: 'CHANNEL_AUTO',
+    channel_id: ch.chat_id,
+    mode: 'AUTO',
+    market_symbol: best.symbol,
+    market_name: best.name,
+    market_type: best.marketType,
+    direction: best.direction,
+    timeframe_sec: ch.tf_sec,
+    timeframe_label: best.timeframeLabel,
+    reference_price: best.price,
+    precision: best.precision,
+    payout: best.payout,
+    score: best.score,
+    category: best.category,
+    indicators_json: JSON.stringify({
+      breakdown: best.breakdown,
+      indicators: best.indicators,
+      supportingEvidence: best.supportingEvidence,
+    }),
+    screenshot_svg: svg,
+    entry_candle_time: entryTime,
+    expiry_candle_time: entryTime + ch.tf_sec,
+    status: 'PENDING_VERIFICATION',
+    created_at: Date.now(),
+  });
+
+  if (sentMsgId) {
+    setSignalTelegramMessage(signalId, numericChatId, sentMsgId);
+  }
+  markChannelSignalDispatched(ch.chat_id, best.symbol);
+  return { ok: true, signalId };
+}
+
+export async function triggerImmediateChannelSignal(
+  chatId: string,
+  opts?: { silentIfNone?: boolean },
+): Promise<{ ok: boolean; status: 'SENT' | 'NO_VALID_SIGNAL' | 'ERROR'; message: string }> {
+  const ch = getSignalChannel(chatId);
+  if (!ch) return { ok: false, status: 'ERROR', message: 'Channel not found' };
+  if (!ch.is_admin) return { ok: false, status: 'ERROR', message: 'Bot must be Channel Admin first' };
+  if (!getBotToken()) return { ok: false, status: 'ERROR', message: 'Telegram bot token not configured' };
+  if (!isNxeConfigured()) return { ok: false, status: 'ERROR', message: 'NXE_API_KEY not configured' };
+
+  try {
+    const config = getScannerConfig();
+    const { markets } = await fetchMarkets();
+    const byType = markets.filter((m) => (ch.market_filter === 'ALL' ? true : m.marketType === ch.market_filter));
+    const highPayout = byType.filter((m) => m.payout >= config.min_payout);
+    const pool = (highPayout.length > 0 ? highPayout : byType).sort((a, b) => b.payout - a.payout);
+    if (pool.length === 0) {
+      return { ok: false, status: 'NO_VALID_SIGNAL', message: `No active ${ch.market_filter} markets available right now.` };
+    }
+
+    const candleMap = await fetchMultiCandles(
+      pool.map((m) => m.symbol),
+      ch.tf_sec,
+      100,
+    );
+
+    const analyses: MarketAnalysisDiagnostics[] = [];
+    for (const m of pool) {
+      const data = candleMap.get(m.symbol);
+      if (!data) continue;
+      analyses.push(
+        analyzeMarketCandles({
+          market: m,
+          candles: data.candles,
+          precision: data.precision,
+          currentPrice: data.price,
+          tfSec: ch.tf_sec,
+          config,
+        }),
+      );
+    }
+
+    analyses.sort(compareBestAnalysis);
+    const qualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
+    const chosen = qualified.find((a) => a.symbol !== ch.last_symbol) ?? qualified[0] ?? null;
+
+    if (!chosen) {
+      return {
+        ok: false,
+        status: 'NO_VALID_SIGNAL',
+        message: opts?.silentIfNone ? '' : 'No pair qualified above strict score/payout thresholds right now.',
+      };
+    }
+
+    const delivered = await deliverChannelSignal(ch, chosen);
+    if (!delivered.ok) {
+      return { ok: false, status: 'ERROR', message: delivered.error || 'Failed to post signal to channel' };
+    }
+    return { ok: true, status: 'SENT', message: `Sent ${chosen.name} (${chosen.direction}) to ${ch.title}` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Scan error';
+    return { ok: false, status: 'ERROR', message: msg };
+  }
+}
+
+async function runChannelAutoSignalTick(): Promise<void> {
+  if (channelTickRunning || !getBotToken() || !isNxeConfigured()) return;
+  const activeChannels = listActiveSignalChannels();
+  if (activeChannels.length === 0) return;
+
+  const nowMs = Date.now();
+  const dueChannels = activeChannels.filter((ch) => {
+    const gapMs = Math.max(1, ch.interval_min) * 60_000;
+    return !ch.last_signal_at || nowMs - ch.last_signal_at >= gapMs;
+  });
+  if (dueChannels.length === 0) return;
+
+  channelTickRunning = true;
+  try {
+    const config = getScannerConfig();
+    const { markets } = await fetchMarkets();
+    if (markets.length === 0) return;
+
+    const groups = new Map<string, SignalChannelRow[]>();
+    for (const ch of dueChannels) {
+      const key = `${ch.tf_sec}:${ch.market_filter}`;
+      const list = groups.get(key) || [];
+      list.push(ch);
+      groups.set(key, list);
+    }
+
+    for (const [, chList] of groups.entries()) {
+      const sample = chList[0];
+      const byType = markets.filter((m) =>
+        sample.market_filter === 'ALL' ? true : m.marketType === sample.market_filter,
+      );
+      const highPayout = byType.filter((m) => m.payout >= config.min_payout);
+      const pool = (highPayout.length > 0 ? highPayout : byType).sort((a, b) => b.payout - a.payout);
+      if (pool.length === 0) continue;
+
+      const candleMap = await fetchMultiCandles(
+        pool.map((m) => m.symbol),
+        sample.tf_sec,
+        100,
+      );
+
+      const analyses: MarketAnalysisDiagnostics[] = [];
+      for (const m of pool) {
+        const data = candleMap.get(m.symbol);
+        if (!data) continue;
+        analyses.push(
+          analyzeMarketCandles({
+            market: m,
+            candles: data.candles,
+            precision: data.precision,
+            currentPrice: data.price,
+            tfSec: sample.tf_sec,
+            config,
+          }),
+        );
+      }
+
+      analyses.sort(compareBestAnalysis);
+      const qualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
+      if (qualified.length === 0) continue;
+
+      for (const ch of chList) {
+        const chosen = qualified.find((a) => a.symbol !== ch.last_symbol) ?? qualified[0];
+        if (!chosen) continue;
+        await deliverChannelSignal(ch, chosen);
+      }
+    }
+  } catch (err) {
+    console.error('[ChannelAutoSignal] Tick error:', err instanceof Error ? err.message : err);
+  } finally {
+    channelTickRunning = false;
+  }
+}
+
+async function notifyOwnersChannelActivated(ch: SignalChannelRow): Promise<void> {
+  const owners = getBotOwnerIds();
+  const map = getEmojiMap();
+  const handle = ch.username ? `@${ch.username}` : `ID ${ch.chat_id}`;
+  const text = [
+    `<blockquote><b>📢 Channel Auto Signal Started Automatically!</b>`,
+    `📌 <b>Channel:</b> ${escapeHtml(ch.title)} (<code>${escapeHtml(handle)}</code>)`,
+    `⚙️ <b>Setup:</b> <code>${escapeHtml(formatTimeframeLabel(ch.tf_sec).toUpperCase())}</code> · <code>${escapeHtml(ch.market_filter)}</code> · Every <code>${ch.interval_min}m</code> · <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct'}</code></blockquote>`,
+    '',
+    '<i>Bot was promoted to Channel Admin — automatic live signals &amp; WIN/LOSS results are now running 24/7!</i>',
+  ].join('\n');
+
+  for (const ownerId of owners) {
+    const numId = Number(ownerId);
+    if (!Number.isFinite(numId)) continue;
+    await sendOrEditMessage(numId, text, {
+      inline_keyboard: [
+        [makeBtn('settings', `Manage ${ch.title.slice(0, 18)}`, '⚙️', `ADMIN:CH:${ch.chat_id}`, 'success', map)],
+        [makeBtn('auto', 'All Channels', '📢', 'ADMIN:CHANNELS', 'primary', map)],
+      ],
+    });
+  }
+}
+
+export async function addOrVerifyTelegramChannel(
+  rawIdentifier: string,
+  addedByTgId?: string,
+): Promise<{ ok: boolean; channel?: SignalChannelRow; newlyActivated?: boolean; error?: string }> {
+  const token = getBotToken();
+  if (!token) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+
+  let target = rawIdentifier.trim();
+  const linkMatch = target.match(/(?:https?:\/\/)?t\.me\/([A-Za-z0-9_]{4,})/i);
+  if (linkMatch) {
+    target = `@${linkMatch[1]}`;
+  } else if (!target.startsWith('@') && !/^-?\d+$/.test(target)) {
+    target = `@${target.replace(/^@+/, '')}`;
+  }
+
+  const chatRes = await callTelegramApiRaw<TelegramChatObj>('getChat', { chat_id: target });
+  if (!chatRes.ok || !chatRes.result) {
+    return {
+      ok: false,
+      error: `Channel not reachable (${chatRes.description || 'Not found'}). Add @${botState.botUsername || 'tbs_zone_bot'} to the channel as Admin first.`,
+    };
+  }
+
+  const chat = chatRes.result;
+  if (chat.type !== 'channel' && chat.type !== 'supergroup' && chat.type !== 'group') {
+    return { ok: false, error: 'Target must be a Telegram Channel or Group.' };
+  }
+
+  if (!botSelfId) {
+    const me = await callTelegramApi<{ id?: number; username?: string }>('getMe');
+    if (me?.id) botSelfId = me.id;
+    if (me?.username) botState.botUsername = me.username;
+  }
+
+  let isAdmin = false;
+  if (botSelfId) {
+    const memberRes = await callTelegramApiRaw<{ status?: string; can_post_messages?: boolean }>('getChatMember', {
+      chat_id: chat.id,
+      user_id: botSelfId,
+    });
+    if (memberRes.ok && memberRes.result) {
+      const st = memberRes.result.status;
+      const canPost = chat.type === 'channel' ? memberRes.result.can_post_messages !== false : true;
+      isAdmin = st === 'creator' || (st === 'administrator' && canPost);
+    }
+  }
+
+  const { channel, newlyActivated } = upsertSignalChannel({
+    chat_id: String(chat.id),
+    username: chat.username ?? null,
+    title: chat.title || chat.username || String(chat.id),
+    chat_type: chat.type || 'channel',
+    added_by_tg_id: addedByTgId ?? null,
+    is_admin: isAdmin ? 1 : 0,
+    last_error: isAdmin ? null : 'Bot needs Admin rights with Post Messages enabled',
+  });
+
+  if (newlyActivated) {
+    await sendOrEditMessage(chat.id, buildChannelWelcomeText(channel), buildChannelInlineMarkup());
+    void notifyOwnersChannelActivated(channel);
+    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true });
+  }
+
+  return { ok: true, channel, newlyActivated };
+}
+
+async function handleMyChatMemberUpdate(update: TelegramUpdate): Promise<void> {
+  const m = update.my_chat_member;
+  if (!m?.chat || !m.new_chat_member) return;
+  const chat = m.chat;
+  if (chat.type !== 'channel' && chat.type !== 'supergroup' && chat.type !== 'group') return;
+
+  const status = m.new_chat_member.status || '';
+  const canPost = chat.type === 'channel' ? m.new_chat_member.can_post_messages !== false : true;
+  const isAdmin = status === 'creator' || (status === 'administrator' && canPost);
+  const chatIdStr = String(chat.id);
+  const existing = getSignalChannel(chatIdStr);
+
+  if (!isAdmin && !existing) {
+    // Still register pending channel when added as member or without post permissions so owner sees it
+    if (status === 'administrator' || status === 'member' || status === 'restricted') {
+      upsertSignalChannel({
+        chat_id: chatIdStr,
+        username: chat.username ?? null,
+        title: chat.title || chat.username || chatIdStr,
+        chat_type: chat.type || 'channel',
+        added_by_tg_id: m.from ? String(m.from.id) : null,
+        is_admin: 0,
+        last_error: 'Give Admin + Post Messages permission to auto-start signals',
+      });
+    }
+    return;
+  }
+
+  const { channel, newlyActivated } = upsertSignalChannel({
+    chat_id: chatIdStr,
+    username: chat.username ?? null,
+    title: chat.title || chat.username || chatIdStr,
+    chat_type: chat.type || 'channel',
+    added_by_tg_id: m.from ? String(m.from.id) : null,
+    is_admin: isAdmin ? 1 : 0,
+    last_error: isAdmin ? null : `Bot status is "${status}" (Admin required)`,
+  });
+
+  if (newlyActivated) {
+    await sendOrEditMessage(chat.id, buildChannelWelcomeText(channel), buildChannelInlineMarkup());
+    await notifyOwnersChannelActivated(channel);
+    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true });
+  } else if (!isAdmin && existing && existing.is_admin === 1) {
+    const owners = getBotOwnerIds();
+    for (const ownerId of owners) {
+      const numId = Number(ownerId);
+      if (!Number.isFinite(numId)) continue;
+      await sendOrEditMessage(
+        numId,
+        `⚠️ <b>Channel Auto Signal Paused:</b> <b>${escapeHtml(channel.title)}</b> (<code>${escapeHtml(channel.chat_id)}</code>) — Bot Admin permission was removed (<code>${escapeHtml(status)}</code>).`,
+      );
+    }
+  }
+}
+
+async function handleChannelPostDiscovery(post: NonNullable<TelegramUpdate['channel_post']>): Promise<void> {
+  if (!post.chat || (post.chat.type !== 'channel' && post.chat.type !== 'supergroup')) return;
+  const chatIdStr = String(post.chat.id);
+  const existing = getSignalChannel(chatIdStr);
+  if (existing && existing.is_admin === 1) return;
+  await addOrVerifyTelegramChannel(chatIdStr);
+}
+
+async function sendAdminChannelsList(
+  chatId: number,
+  user: UserRow,
+  editMessageId?: number,
+  notice?: string,
+): Promise<void> {
+  if (!isBotOwner(user.telegram_id)) return;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const channels = listSignalChannels();
+  const activeCount = channels.filter((c) => c.is_admin === 1 && c.enabled === 1).length;
+  const botHandle = botState.botUsername ? `@${botState.botUsername}` : 'this bot';
+
+  const lines: string[] = [
+    `<blockquote><b>📢 ${lang === 'bn' ? 'চ্যানেল অটো সিগন্যাল' : 'Channel Auto Signal'} (${activeCount}/${channels.length} Active)</b>`,
+    lang === 'bn'
+      ? `✨ যেকোনো চ্যানেলে <code>${escapeHtml(botHandle)}</code> কে <b>Admin (Post Messages)</b> দিলেই অটো সিগন্যাল চালু হয়ে যাবে!`
+      : `✨ Add <code>${escapeHtml(botHandle)}</code> as <b>Admin (Post Messages)</b> to any channel and Auto Signal starts automatically!</blockquote>`,
+  ];
+
+  if (!lines[1].endsWith('</blockquote>')) {
+    lines[1] += '</blockquote>';
+  }
+  if (notice) {
+    lines.push('', `ℹ️ <i>${escapeHtml(notice)}</i>`);
+  }
+
+  const rows: TgInlineBtn[][] = [];
+  if (channels.length === 0) {
+    lines.push(
+      '',
+      lang === 'bn'
+        ? `<i>এখনো কোনো চ্যানেল যুক্ত হয়নি।\nচ্যানেল এড করতে বটে <code>${escapeHtml(botHandle)}</code>-কে আপনার চ্যানেলে Admin দিন অথবা লিখুন: <code>/addchannel @channelname</code></i>`
+        : `<i>No channels connected yet.\nPromote <code>${escapeHtml(botHandle)}</code> as Admin in your channel, forward a channel post here, or send <code>/addchannel @channelname</code>.</i>`,
+    );
+  } else {
+    lines.push('');
+    for (const ch of channels) {
+      const stateBadge = !ch.is_admin ? '🔒 Need Admin' : ch.enabled ? '🟢 LIVE AUTO' : '⏸ Paused';
+      const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
+      lines.push(
+        `• <b>${escapeHtml(ch.title)}</b> — <code>${stateBadge}</code> · <code>${tfLabel}</code> · <code>${ch.market_filter}</code> · <code>${ch.interval_min}m</code> · Sent: <code>${ch.signals_sent}</code>`,
+      );
+      rows.push([
+        {
+          text: `${ch.enabled && ch.is_admin ? '🟢' : ch.is_admin ? '⏸' : '🔒'} ${ch.title.slice(0, 26)} (${ch.signals_sent})`,
+          callback_data: `ADMIN:CH:${ch.chat_id}`,
+          style: ch.enabled && ch.is_admin ? 'success' : ch.is_admin ? 'primary' : 'danger',
+        },
+      ]);
+    }
+  }
+
+  rows.push([
+    makeBtn('back', lang === 'bn' ? 'এডমিন প্যানেল' : 'Admin Panel', '⬅️', 'ADMIN:HOME', 'danger', map),
+  ]);
+
+  await sendOrEditMessage(chatId, lines.join('\n'), { inline_keyboard: rows }, editMessageId);
+}
+
+async function sendAdminChannelDetail(
+  chatId: number,
+  user: UserRow,
+  channelId: string,
+  editMessageId?: number,
+  notice?: string,
+): Promise<void> {
+  if (!isBotOwner(user.telegram_id)) return;
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const map = getEmojiMap();
+  const ch = getSignalChannel(channelId);
+  if (!ch) {
+    await sendAdminChannelsList(chatId, user, editMessageId);
+    return;
+  }
+
+  const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
+  const statusText = !ch.is_admin ? '🔒 Needs Bot Admin' : ch.enabled ? '🟢 LIVE AUTO ON' : '⏸ Paused';
+  const lastAt = ch.last_signal_at
+    ? new Date(ch.last_signal_at).toISOString().slice(11, 16) + ' UTC'
+    : 'Never';
+
+  const lines = [
+    `<blockquote><b>📢 ${escapeHtml(ch.title)}</b>`,
+    `🆔 <b>Chat ID:</b> <code>${escapeHtml(ch.chat_id)}</code>${ch.username ? ` (<code>@${escapeHtml(ch.username)}</code>)` : ''}`,
+    `⚡ <b>Status:</b> <code>${statusText}</code> · <b>Sent:</b> <code>${ch.signals_sent}</code> · <b>Last:</b> <code>${lastAt}</code>`,
+    `⚙️ <b>Config:</b> <code>${tfLabel}</code> · <code>${ch.market_filter}</code> · Gap <code>${ch.interval_min}m</code> · <code>${ch.allow_mtg ? 'MTG 1' : 'Direct'}</code> · Results <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
+  ];
+
+  if (ch.last_error) {
+    lines.push('', `⚠️ <i>${escapeHtml(ch.last_error)}</i>`);
+  }
+  if (notice) {
+    lines.push('', `ℹ️ <b>${escapeHtml(notice)}</b>`);
+  }
+
+  const rows: TgInlineBtn[][] = [
+    [
+      {
+        text: ch.enabled && ch.is_admin ? '⏸ Pause Auto Signal' : '▶ Start Auto Signal',
+        callback_data: `ADMIN:CH_TOGGLE:${ch.chat_id}`,
+        style: ch.enabled && ch.is_admin ? 'danger' : 'success',
+      },
+      {
+        text: '⚡ Send Signal Now',
+        callback_data: `ADMIN:CH_NOW:${ch.chat_id}`,
+        style: 'success',
+      },
+    ],
+    [
+      { text: ch.tf_sec === 60 ? '✓ M1' : 'M1', callback_data: `ADMIN:CH_TF:${ch.chat_id}:60`, style: ch.tf_sec === 60 ? 'success' : 'primary' },
+      { text: ch.tf_sec === 120 ? '✓ M2' : 'M2', callback_data: `ADMIN:CH_TF:${ch.chat_id}:120`, style: ch.tf_sec === 120 ? 'success' : 'primary' },
+      { text: ch.tf_sec === 300 ? '✓ M5' : 'M5', callback_data: `ADMIN:CH_TF:${ch.chat_id}:300`, style: ch.tf_sec === 300 ? 'success' : 'primary' },
+      { text: ch.tf_sec === 900 ? '✓ M15' : 'M15', callback_data: `ADMIN:CH_TF:${ch.chat_id}:900`, style: ch.tf_sec === 900 ? 'success' : 'primary' },
+    ],
+    [
+      { text: ch.market_filter === 'ALL' ? '✓ ALL' : 'ALL', callback_data: `ADMIN:CH_MKT:${ch.chat_id}:ALL`, style: ch.market_filter === 'ALL' ? 'success' : 'primary' },
+      { text: ch.market_filter === 'OTC' ? '✓ OTC' : 'OTC', callback_data: `ADMIN:CH_MKT:${ch.chat_id}:OTC`, style: ch.market_filter === 'OTC' ? 'success' : 'primary' },
+      { text: ch.market_filter === 'REAL' ? '✓ REAL' : 'REAL', callback_data: `ADMIN:CH_MKT:${ch.chat_id}:REAL`, style: ch.market_filter === 'REAL' ? 'success' : 'primary' },
+    ],
+    [
+      { text: ch.interval_min === 1 ? '✓ 1m' : '1m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:1`, style: ch.interval_min === 1 ? 'success' : 'primary' },
+      { text: ch.interval_min === 2 ? '✓ 2m' : '2m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:2`, style: ch.interval_min === 2 ? 'success' : 'primary' },
+      { text: ch.interval_min === 3 ? '✓ 3m' : '3m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:3`, style: ch.interval_min === 3 ? 'success' : 'primary' },
+      { text: ch.interval_min === 5 ? '✓ 5m' : '5m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:5`, style: ch.interval_min === 5 ? 'success' : 'primary' },
+      { text: ch.interval_min === 10 ? '✓ 10m' : '10m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:10`, style: ch.interval_min === 10 ? 'success' : 'primary' },
+    ],
+    [
+      {
+        text: ch.allow_mtg ? '✓ MTG 1: ON' : 'MTG 1: OFF',
+        callback_data: `ADMIN:CH_MTG:${ch.chat_id}`,
+        style: ch.allow_mtg ? 'success' : 'primary',
+      },
+      {
+        text: ch.post_results ? '✓ Auto Result: ON' : 'Auto Result: OFF',
+        callback_data: `ADMIN:CH_RES:${ch.chat_id}`,
+        style: ch.post_results ? 'success' : 'primary',
+      },
+    ],
+    [
+      { text: '🔄 Verify Admin', callback_data: `ADMIN:CH_VERIFY:${ch.chat_id}`, style: 'primary' },
+      { text: '🗑 Remove', callback_data: `ADMIN:CH_DEL:${ch.chat_id}`, style: 'danger' },
+    ],
+    [makeBtn('back', lang === 'bn' ? 'চ্যানেল লিস্ট' : 'All Channels', '⬅️', 'ADMIN:CHANNELS', 'danger', map)],
+  ];
+
+  await sendOrEditMessage(chatId, lines.join('\n'), { inline_keyboard: rows }, editMessageId);
+}
+
+async function notifyUserMembershipActivated(targetTgId: string, plan: string, durationDays: number): Promise<void> {
+  const numericId = Number(targetTgId);
+  if (!Number.isFinite(numericId)) return;
+  const map = getEmojiMap();
+  const crownIcon = ce('crown', '👑', map);
+  await sendOrEditMessage(
+    numericId,
+    [
+      `<blockquote><b>${crownIcon} UNLIMITED PRO ACTIVATED!</b>`,
+      `📦 <b>Plan:</b> <code>${escapeHtml(plan)} PRO</code>`,
+      `⏳ <b>Duration:</b> <code>${durationDays} Days (Unlimited Signals)</code></blockquote>`,
+      '',
+      '✨ <i>Your Unlimited Pro membership is now active!</i>',
+    ].join('\n'),
+    {
+      inline_keyboard: [[makeBtn('live', 'Start Trading Now', '⚡', 'TOOL:MENU', 'success', map)]],
+    },
+    undefined,
+    TG_EFFECT_WIN_CONFETTI,
+  );
+}
+
+function matchEmojiSlotByFallback(fallbackChar: string, alreadyUsed: Set<string>): string | null {
+  const clean = fallbackChar.trim();
+  for (const meta of BOT_EMOJI_SLOTS) {
+    if (alreadyUsed.has(meta.slot)) continue;
+    if (meta.matchFallbacks.includes(clean)) {
+      return meta.slot;
+    }
+  }
+  return null;
+}
+
+async function importCustomEmojiPack(packShortName: string): Promise<{ imported: number; total: number }> {
+  const res = await callTelegramApi<{
+    sticker_type?: string;
+    stickers?: Array<{ custom_emoji_id?: string; emoji?: string }>;
+  }>('getStickerSet', { name: packShortName });
+  if (!res || !Array.isArray(res.stickers)) {
+    throw new Error(`Emoji pack "${packShortName}" not found or inaccessible.`);
+  }
+  const customStickers = res.stickers.filter((s) => s.custom_emoji_id);
+  if (customStickers.length === 0) {
+    throw new Error(`"${packShortName}" is a regular sticker pack, not a custom_emoji pack.`);
+  }
+
+  const used = new Set<string>();
+  let imported = 0;
+
+  // Pass 1: exact emoji match
+  for (const st of customStickers) {
+    if (!st.custom_emoji_id) continue;
+    const fb = st.emoji || '✨';
+    const slot = matchEmojiSlotByFallback(fb, used);
+    if (slot) {
+      setBotCustomEmoji(slot, st.custom_emoji_id, fb);
+      used.add(slot);
+      imported += 1;
+    }
+  }
+
+  // Pass 2: fill any remaining empty slots cleanly
+  for (const st of customStickers) {
+    if (!st.custom_emoji_id) continue;
+    const nextEmpty = BOT_EMOJI_SLOTS.find((m) => !used.has(m.slot) && !getBotCustomEmojis()[m.slot]);
+    if (!nextEmpty) break;
+    setBotCustomEmoji(nextEmpty.slot, st.custom_emoji_id, st.emoji || nextEmpty.defaultFallback);
+    used.add(nextEmpty.slot);
+    imported += 1;
+  }
+
+  return { imported, total: customStickers.length };
+}
+
+async function handleOwnerCustomEmojiMessage(
+  chatId: number,
+  user: UserRow,
+  text: string,
+  entities: TgMessageEntity[],
+): Promise<boolean> {
+  const customEntities = entities.filter((e) => e.type === 'custom_emoji' && e.custom_emoji_id);
+  if (customEntities.length === 0) return false;
+  const tgId = user.telegram_id;
+  if (!isBotOwner(tgId)) return false;
+
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+  const targetSlot = pendingEmojiSlotByUser.get(tgId);
+
+  if (targetSlot && customEntities.length === 1) {
+    const ent = customEntities[0];
+    const fb = text.slice(ent.offset, ent.offset + ent.length) || '✨';
+    setBotCustomEmoji(targetSlot, ent.custom_emoji_id!, fb);
+    pendingEmojiSlotByUser.delete(tgId);
+    await sendEmojiStudioMenu(chatId, user);
+    return true;
+  }
+
+  const used = new Set<string>();
+  const assignedList: string[] = [];
+
+  for (const ent of customEntities) {
+    const id = ent.custom_emoji_id!;
+    const fb = text.slice(ent.offset, ent.offset + ent.length) || '✨';
+    let slot = targetSlot && !used.has(targetSlot) ? targetSlot : matchEmojiSlotByFallback(fb, used);
+    if (!slot) {
+      const existing = getBotCustomEmojis();
+      const emptySlot = BOT_EMOJI_SLOTS.find((m) => !used.has(m.slot) && !existing[m.slot]);
+      const anyUnused = BOT_EMOJI_SLOTS.find((m) => !used.has(m.slot));
+      slot = (emptySlot || anyUnused)?.slot ?? null;
+    }
+    if (slot) {
+      setBotCustomEmoji(slot, id, fb);
+      used.add(slot);
+      assignedList.push(`• <code>${escapeHtml(slot)}</code> → <tg-emoji emoji-id="${id}">${escapeHtml(fb)}</tg-emoji>`);
+    }
+  }
+  pendingEmojiSlotByUser.delete(tgId);
+
+  const map = getEmojiMap();
+  const confirmHtml =
+    lang === 'bn'
+      ? `<blockquote><b>✅ ${assignedList.length}টি Telegram Premium Emoji সেট হয়েছে!</b></blockquote>\n\n${assignedList.join('\n')}`
+      : `<blockquote><b>✅ Applied ${assignedList.length} Telegram Premium Emoji(s)!</b></blockquote>\n\n${assignedList.join('\n')}`;
+
+  await sendOrEditMessage(chatId, confirmHtml, {
+    inline_keyboard: [
+      [makeBtn('brand', lang === 'bn' ? 'প্রিভিউ মেনু দেখুন' : 'Open Updated Menu', '💎', 'TOOL:MENU', 'success', map)],
+      [makeBtn('settings', lang === 'bn' ? 'ইমোজি স্টুডিও' : 'Emoji Studio', '✨', 'TOOL:EMOJIS', 'primary', map)],
+    ],
+  });
+  return true;
+}
+
+function getCallbackTouchToast(data: string): string | undefined {
+  if (data === 'ADMIN:CHANNELS') return '📢 Loading Channels...';
+  if (data.startsWith('ADMIN:CH_NOW:')) return '⚡ Scanning & broadcasting signal...';
+  if (data.startsWith('ADMIN:CH_VERIFY:')) return '🔄 Checking bot admin status...';
+  if (data.startsWith('ADMIN:CH')) return '📢 Updating channel...';
+  if (data === 'TOOL:MENU') return '✨ Menu updated';
+  if (data === 'TOOL:LIVE') return '🌐 Select market type';
+  if (data === 'TOOL:AUTO') return '⚡ Launching Auto #1 Scanner...';
+  if (data === 'TOOL:FUTURE') return '🔮 Launching Future AI...';
+  if (data === 'TOOL:ADMIN' || data === 'ADMIN:HOME') return '🛡 Admin Panel';
+  if (data === 'TOOL:EMOJIS') return '✨ Opening Premium Emoji Studio...';
+  if (data.startsWith('SCAN_AUTO:')) return '⚡ Scanning #1 setup...';
+  if (data.startsWith('ANALYZE_PAIR:')) return '📊 Analyzing pair...';
+  if (data.startsWith('SET_LANG:')) return '✓ Language updated';
+  if (data.startsWith('SET_TF:')) return '✓ Timeframe updated';
+  if (data.startsWith('SET_FILTER:')) return '✓ Market filter updated';
+  if (data.startsWith('SET_MTG:')) return '✓ MTG mode updated';
+  if (data.startsWith('CHECK_SIG:')) return '🔍 Checking trade result...';
+  if (data.startsWith('EMOJI_SLOT:')) return '🎯 Send 1 Premium Emoji in chat';
+  return undefined;
+}
+
+export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
+  if (update.my_chat_member) {
+    await handleMyChatMemberUpdate(update);
+    return;
+  }
+
+  if (update.channel_post) {
+    await handleChannelPostDiscovery(update.channel_post);
+    return;
+  }
+
+  if (update.callback_query && update.callback_query.from) {
+    const cq = update.callback_query;
+    const fromUser = update.callback_query.from;
+    const tgId = String(fromUser.id);
+    const chatId = cq.message?.chat?.id ?? fromUser.id;
+    const isPhotoMessage = Array.isArray(cq.message?.photo) && cq.message.photo.length > 0;
+    const editMsgId = !isPhotoMessage ? cq.message?.message_id : undefined;
+    const data = cq.data || '';
+
+    const user = upsertTelegramUser({
+      telegram_id: tgId,
+      username: fromUser.username ?? null,
+      first_name: fromUser.first_name ?? null,
+      last_name: fromUser.last_name ?? null,
+    });
+
+    const toast = data.startsWith('ADMIN:') || data === 'TOOL:ADMIN' || data === 'TOOL:EMOJIS'
+      ? (isBotOwner(tgId) ? getCallbackTouchToast(data) : undefined)
+      : getCallbackTouchToast(data);
+
+    void callTelegramApiRaw('answerCallbackQuery', {
+      callback_query_id: cq.id,
+      ...(toast ? { text: toast, show_alert: false } : {}),
+    });
+
+    try {
+      if (data.startsWith('ADMIN:')) {
+        if (!isBotOwner(tgId)) return;
+        const parts = data.split(':');
+        const action = parts[1];
+        if (action === 'HOME') {
+          await sendAdminDashboard(chatId, user, editMsgId);
+          return;
+        }
+        if (action === 'PAYS') {
+          const pg = Number(parts[2] || 0);
+          await sendAdminPayments(chatId, user, Number.isFinite(pg) ? pg : 0, editMsgId);
+          return;
+        }
+        if (action === 'PAY_OK') {
+          const payId = Number(parts[2]);
+          const pay = adminListPaymentRecords(150).find((p) => p.id === payId);
+          if (pay && pay.status === 'PENDING_VERIFICATION') {
+            const res = adminActivateMembership({
+              telegram_id: pay.telegram_id,
+              plan: pay.plan,
+              payment_id: pay.id,
+              processed_by: `tg_owner:${tgId}`,
+              notes: 'Approved via Telegram Owner Panel',
+            });
+            await notifyUserMembershipActivated(res.user.telegram_id, pay.plan, res.payment.duration_days);
+          }
+          await sendAdminPayments(chatId, user, 0, editMsgId);
+          return;
+        }
+        if (action === 'PAY_NO') {
+          const payId = Number(parts[2]);
+          if (Number.isFinite(payId)) {
+            adminRejectPayment(payId, `tg_owner:${tgId}`);
+          }
+          await sendAdminPayments(chatId, user, 0, editMsgId);
+          return;
+        }
+        if (action === 'USERS') {
+          const pg = Number(parts[2] || 0);
+          await sendAdminUsers(chatId, user, Number.isFinite(pg) ? pg : 0, editMsgId);
+          return;
+        }
+        if (action === 'USER') {
+          const targetId = parts[2];
+          if (targetId) await sendAdminUserDetail(chatId, user, targetId, editMsgId);
+          return;
+        }
+        if (action === 'ACT') {
+          const targetId = parts[2];
+          const plan = parts[3] === 'WEEKLY' ? 'WEEKLY' : 'MONTHLY';
+          if (targetId) {
+            const res = adminActivateMembership({
+              telegram_id: targetId,
+              plan,
+              processed_by: `tg_owner:${tgId}`,
+              notes: 'Activated via Telegram Owner Panel',
+            });
+            await notifyUserMembershipActivated(targetId, plan, res.payment.duration_days);
+            await sendAdminUserDetail(chatId, user, targetId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'EXT') {
+          const targetId = parts[2];
+          const days = Number(parts[3] || 7);
+          if (targetId) {
+            adminExtendMembership({
+              telegram_id: targetId,
+              add_days: Number.isFinite(days) ? days : 7,
+              processed_by: `tg_owner:${tgId}`,
+            });
+            await sendAdminUserDetail(chatId, user, targetId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'FREE') {
+          const targetId = parts[2];
+          if (targetId) {
+            adminChangePlan({ telegram_id: targetId, plan: 'NONE' });
+            await sendAdminUserDetail(chatId, user, targetId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'SUSP') {
+          const targetId = parts[2];
+          if (targetId) {
+            adminSuspendMembership({ telegram_id: targetId, reason: 'Suspended by owner in Telegram' });
+            await sendAdminUserDetail(chatId, user, targetId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'CFG') {
+          await sendAdminScannerConfig(chatId, user, editMsgId);
+          return;
+        }
+        if (action === 'CFG_SET') {
+          const field = parts[2];
+          const val = Number(parts[3]);
+          if (field === 'min_score' && Number.isFinite(val)) {
+            updateScannerConfig({ min_score: val });
+          } else if (field === 'min_payout' && Number.isFinite(val)) {
+            updateScannerConfig({ min_payout: val });
+          } else if (field === 'allow_mtg1' && Number.isFinite(val)) {
+            updateScannerConfig({ allow_mtg1: val ? 1 : 0 });
+          }
+          await sendAdminScannerConfig(chatId, user, editMsgId);
+          return;
+        }
+        if (action === 'CHANNELS') {
+          await sendAdminChannelsList(chatId, user, editMsgId);
+          return;
+        }
+        if (action === 'CH') {
+          const channelId = parts[2];
+          if (channelId) await sendAdminChannelDetail(chatId, user, channelId, editMsgId);
+          return;
+        }
+        if (action === 'CH_TOGGLE') {
+          const channelId = parts[2];
+          const ch = channelId ? getSignalChannel(channelId) : null;
+          if (ch) {
+            if (!ch.is_admin) {
+              const verified = await addOrVerifyTelegramChannel(ch.chat_id, tgId);
+              await sendAdminChannelDetail(
+                chatId,
+                user,
+                ch.chat_id,
+                editMsgId,
+                verified.channel?.is_admin ? 'Verified Admin & Auto Signal Activated!' : verified.error || 'Bot is still not Admin in this channel.',
+              );
+            } else {
+              const nextEnabled = ch.enabled ? 0 : 1;
+              updateSignalChannelSettings(ch.chat_id, { enabled: nextEnabled });
+              await sendAdminChannelDetail(
+                chatId,
+                user,
+                ch.chat_id,
+                editMsgId,
+                nextEnabled ? 'Auto Signal STARTED' : 'Auto Signal PAUSED',
+              );
+            }
+          }
+          return;
+        }
+        if (action === 'CH_TF') {
+          const channelId = parts[2];
+          const tf = Number(parts[3]);
+          if (channelId && Number.isFinite(tf)) {
+            updateSignalChannelSettings(channelId, { tf_sec: tf });
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'CH_MKT') {
+          const channelId = parts[2];
+          const mkt = parts[3] === 'OTC' || parts[3] === 'REAL' ? parts[3] : 'ALL';
+          if (channelId) {
+            updateSignalChannelSettings(channelId, { market_filter: mkt });
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'CH_INT') {
+          const channelId = parts[2];
+          const mins = Number(parts[3]);
+          if (channelId && Number.isFinite(mins)) {
+            updateSignalChannelSettings(channelId, { interval_min: mins });
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'CH_MTG') {
+          const channelId = parts[2];
+          const ch = channelId ? getSignalChannel(channelId) : null;
+          if (ch) {
+            updateSignalChannelSettings(channelId, { allow_mtg: ch.allow_mtg ? 0 : 1 });
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'CH_RES') {
+          const channelId = parts[2];
+          const ch = channelId ? getSignalChannel(channelId) : null;
+          if (ch) {
+            updateSignalChannelSettings(channelId, { post_results: ch.post_results ? 0 : 1 });
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId);
+          }
+          return;
+        }
+        if (action === 'CH_VERIFY') {
+          const channelId = parts[2];
+          if (channelId) {
+            const res = await addOrVerifyTelegramChannel(channelId, tgId);
+            await sendAdminChannelDetail(
+              chatId,
+              user,
+              channelId,
+              editMsgId,
+              res.channel?.is_admin
+                ? 'Verified: Bot is Channel Admin'
+                : res.error || 'Bot does not have Admin + Post Messages yet',
+            );
+          }
+          return;
+        }
+        if (action === 'CH_NOW') {
+          const channelId = parts[2];
+          if (channelId) {
+            const res = await triggerImmediateChannelSignal(channelId);
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId, res.message);
+          }
+          return;
+        }
+        if (action === 'CH_DEL') {
+          const channelId = parts[2];
+          if (channelId) {
+            deleteSignalChannel(channelId);
+            await sendAdminChannelsList(chatId, user, editMsgId, 'Channel removed from auto-signal list.');
+          }
+          return;
+        }
+        return;
+      }
+
+      if (data.startsWith('TOOL:')) {
+        await dispatchTool(chatId, user, data.slice(5), editMsgId);
+        return;
+      }
+
+      if (data.startsWith('EMOJI_SLOT:')) {
+        if (isBotOwner(tgId)) {
+          const slot = data.slice('EMOJI_SLOT:'.length);
+          pendingEmojiSlotByUser.set(tgId, slot);
+          await sendEmojiStudioMenu(chatId, user, editMsgId);
+        }
+        return;
+      }
+
+      if (data === 'EMOJI_RESET') {
+        if (isBotOwner(tgId)) {
+          resetBotCustomEmojis();
+          pendingEmojiSlotByUser.delete(tgId);
+          await sendEmojiStudioMenu(chatId, user, editMsgId);
+        }
+        return;
+      }
+
+      if (data.startsWith('LIVE_MKT:')) {
+        const mkt = data.split(':')[1] === 'REAL' ? 'REAL' : 'OTC';
+        await sendAnalysisModeMenu(chatId, user, mkt, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('SCAN_AUTO:')) {
+        const filter = data.split(':')[1] === 'REAL' ? 'REAL' : data.split(':')[1] === 'OTC' ? 'OTC' : 'ALL';
+        await runBotScanner(chatId, user, 'AUTO', filter, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('PAIRS:')) {
+        const parts = data.split(':');
+        const mkt = parts[1] === 'REAL' ? 'REAL' : 'OTC';
+        const page = Number(parts[2] || 0);
+        await sendManualPairsGrid(chatId, user, mkt, Number.isFinite(page) ? page : 0, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('ANALYZE_PAIR:')) {
+        const symbol = data.slice('ANALYZE_PAIR:'.length);
+        await runManualPairSignal(chatId, user, symbol, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('CHECK_SIG:')) {
+        const sigId = data.slice('CHECK_SIG:'.length);
+        await handleCheckSingleSignal(chatId, user, sigId);
+        return;
+      }
+
+      if (data.startsWith('SET_LANG:')) {
+        const lang: 'en' | 'bn' = data.split(':')[1] === 'bn' ? 'bn' : 'en';
+        const updated = updateUserPreferences(tgId, { preferred_lang: lang }) || user;
+        await sendSettingsMenu(chatId, updated, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('SET_TF:')) {
+        const tf = Number(data.split(':')[1]);
+        const updated = updateUserPreferences(tgId, { preferred_tf: tf }) || user;
+        await sendSettingsMenu(chatId, updated, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('SET_FILTER:')) {
+        const filter = data.split(':')[1] as 'ALL' | 'OTC' | 'REAL';
+        const updated = updateUserPreferences(tgId, { preferred_market_filter: filter }) || user;
+        await sendSettingsMenu(chatId, updated, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('SET_MTG:')) {
+        const mtg = data.split(':')[1] === '0' ? 0 : 1;
+        const updated = updateUserPreferences(tgId, { preferred_mtg: mtg }) || user;
+        await sendSettingsMenu(chatId, updated, editMsgId);
+        return;
+      }
+
+      if (data.startsWith('PAIR:')) {
+        await handlePairInsight(chatId, user, data.slice(5), editMsgId);
+        return;
+      }
+
+      if (data.startsWith('REQ_PLAN:')) {
+        const plan = data.split(':')[1] === 'WEEKLY' ? 'WEEKLY' : 'MONTHLY';
+        const rec = createPaymentRequest({
+          telegram_id: tgId,
+          plan,
+          notes: 'Requested via Telegram Bot chat',
+        });
+        const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+        const map = getEmojiMap();
+        await sendOrEditMessage(
+          chatId,
+          lang === 'bn'
+            ? `<blockquote>✅ <b>${plan} প্ল্যান রিকোয়েস্ট (#${rec.id}) জমা হয়েছে!</b>\n📌 স্ট্যাটাস: <code>PENDING_VERIFICATION</code>\n🆔 আপনার TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nঅ্যাক্টিভেশনের জন্য যোগাযোগ করুন: @tradereyasin7`
+            : `<blockquote>✅ <b>${plan} activation request (#${rec.id}) submitted!</b>\n📌 Status: <code>PENDING_VERIFICATION</code>\n🆔 Your TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nContact @tradereyasin7 to activate your Unlimited Pro plan.`,
+          {
+            inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
+          },
+          editMsgId,
+        );
+      }
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : 'Unexpected error';
+      await sendOrEditMessage(chatId, `⚠️ <b>${escapeHtml(errText)}</b>`);
+    }
+    return;
+  }
+
+  const msg = update?.message;
+  if (!msg || !msg.chat || !msg.from || typeof msg.text !== 'string') return;
+  if (msg.chat.type && msg.chat.type !== 'private') return;
+
+  const text = msg.text.trim();
+  const tgId = String(msg.from.id);
+  const user = upsertTelegramUser({
+    telegram_id: tgId,
+    username: msg.from.username ?? null,
+    first_name: msg.from.first_name ?? null,
+    last_name: msg.from.last_name ?? null,
+  });
+  const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
+
+  if (msg.message_id) {
+    reactTelegramMessage(msg.chat.id, msg.message_id, '⚡');
+  }
+
+  try {
+    // Owner-only /admin command (claims passcode on first setup if unclaimed, or verifies existing passcode)
+    if (text === '/admin' || text.startsWith('/admin ')) {
+      const passcodeArg = text.slice('/admin'.length).trim();
+      if (passcodeArg) {
+        const claimStatus = getAdminClaimStatus();
+        if (!claimStatus.claimed && !claimStatus.envConfigured && passcodeArg.length >= 6) {
+          if (claimAdminPasscode(passcodeArg)) {
+            await addBotOwnerId(tgId);
+          }
+        } else if (verifyAdminPasscode(passcodeArg)) {
+          await addBotOwnerId(tgId);
+        }
+      }
+      if (isBotOwner(tgId)) {
+        await sendAdminDashboard(msg.chat.id, user);
+      } else {
+        await sendToolsMenu(msg.chat.id, lang, true, user);
+      }
+      return;
+    }
+
+    // Owner-only /emoji command (claims passcode on first setup if unclaimed, or verifies existing passcode)
+    if (text === '/emoji' || text.startsWith('/emoji ')) {
+      const passcodeArg = text.slice('/emoji'.length).trim();
+      if (passcodeArg) {
+        const claimStatus = getAdminClaimStatus();
+        if (!claimStatus.claimed && !claimStatus.envConfigured && passcodeArg.length >= 6) {
+          if (claimAdminPasscode(passcodeArg)) {
+            await addBotOwnerId(tgId);
+          }
+        } else if (verifyAdminPasscode(passcodeArg)) {
+          await addBotOwnerId(tgId);
+        }
+      }
+      if (isBotOwner(tgId)) {
+        await sendEmojiStudioMenu(msg.chat.id, user);
+      } else {
+        await sendToolsMenu(msg.chat.id, lang, true, user);
+      }
+      return;
+    }
+
+    // Owner-only /addowner <tg_id>
+    if (text.startsWith('/addowner ') && isBotOwner(tgId)) {
+      const newOwnerId = text.slice('/addowner'.length).trim();
+      if (/^\d{4,20}$/.test(newOwnerId)) {
+        await addBotOwnerId(newOwnerId);
+        await sendOrEditMessage(
+          msg.chat.id,
+          `👑 Added Owner TG ID: <code>${escapeHtml(newOwnerId)}</code>`,
+          { inline_keyboard: [[{ text: '🛡 Admin Panel', callback_data: 'ADMIN:HOME', style: 'danger' }]] },
+        );
+      }
+      return;
+    }
+
+    // Owner-only /activate <tg_id> WEEKLY|MONTHLY and /suspend <tg_id>
+    if (text.startsWith('/activate ') && isBotOwner(tgId)) {
+      const args = text.split(/\s+/);
+      const targetId = args[1]?.trim();
+      const planArg = args[2]?.toUpperCase() === 'WEEKLY' ? 'WEEKLY' : 'MONTHLY';
+      if (targetId && /^\d{4,20}$/.test(targetId)) {
+        const res = adminActivateMembership({
+          telegram_id: targetId,
+          plan: planArg,
+          processed_by: `tg_owner:${tgId}`,
+          notes: 'Activated via /activate command',
+        });
+        await notifyUserMembershipActivated(targetId, planArg, res.payment.duration_days);
+        await sendOrEditMessage(
+          msg.chat.id,
+          `✅ Activated <code>${escapeHtml(targetId)}</code> → <b>${planArg}</b> (${res.payment.duration_days}d).`,
+          { inline_keyboard: [[{ text: '🛡 Admin Panel', callback_data: 'ADMIN:HOME', style: 'danger' }]] },
+        );
+      }
+      return;
+    }
+
+    if (text.startsWith('/suspend ') && isBotOwner(tgId)) {
+      const targetId = text.slice('/suspend'.length).trim();
+      if (targetId && /^\d{4,20}$/.test(targetId)) {
+        adminSuspendMembership({ telegram_id: targetId, reason: 'Suspended by owner' });
+        await sendOrEditMessage(
+          msg.chat.id,
+          `🚫 Suspended user <code>${escapeHtml(targetId)}</code>.`,
+          { inline_keyboard: [[{ text: '🛡 Admin Panel', callback_data: 'ADMIN:HOME', style: 'danger' }]] },
+        );
+      }
+      return;
+    }
+
+    // Check /emojipack <name> or t.me/addemoji/<name> link from Owner
+    const packMatch = text.match(/(?:t\.me\/addemoji\/|^\/emojipack\s+)([A-Za-z0-9_]+)/i);
+    if (packMatch && isBotOwner(tgId)) {
+      const packName = packMatch[1];
+      const res = await importCustomEmojiPack(packName);
+      const map = getEmojiMap();
+      await sendOrEditMessage(
+        msg.chat.id,
+        lang === 'bn'
+          ? `<blockquote><b>✅ প্যাক ইমপোর্ট সম্পন্ন!</b>\n📦 প্যাক: <code>${escapeHtml(packName)}</code>\n✨ ইমপোর্ট হয়েছে: <code>${res.imported}</code> টি প্রিমিয়াম ইমোজি</blockquote>`
+          : `<blockquote><b>✅ Pack Imported!</b>\n📦 Pack: <code>${escapeHtml(packName)}</code>\n✨ Applied: <code>${res.imported}</code> Premium Emoji(s)</blockquote>`,
+        {
+          inline_keyboard: [
+            [makeBtn('brand', lang === 'bn' ? 'মেনু দেখুন' : 'Preview Menu', '💎', 'TOOL:MENU', 'success', map)],
+            [makeBtn('settings', 'Emoji Studio', '✨', 'TOOL:EMOJIS', 'primary', map)],
+          ],
+        },
+      );
+      return;
+    }
+
+    // Owner-only /channels and /addchannel <@username | -100chat_id>
+    if ((text === '/channels' || text === '/channels ') && isBotOwner(tgId)) {
+      await sendAdminChannelsList(msg.chat.id, user);
+      return;
+    }
+
+    if ((text === '/addchannel' || text.startsWith('/addchannel ')) && isBotOwner(tgId)) {
+      const target = text.slice('/addchannel'.length).trim();
+      if (!target) {
+        await sendOrEditMessage(
+          msg.chat.id,
+          '📢 <b>How to add Channel Auto Signal:</b>\n1. Add <code>@' +
+            escapeHtml(botState.botUsername || 'tbs_zone_bot') +
+            '</code> to your channel as <b>Admin (Post Messages)</b> — it starts automatically!\n2. Or send: <code>/addchannel @yourchannel</code> (or forward any post from your channel here).',
+          { inline_keyboard: [[{ text: '📢 Manage Channels', callback_data: 'ADMIN:CHANNELS', style: 'primary' }]] },
+        );
+        return;
+      }
+      const res = await addOrVerifyTelegramChannel(target, tgId);
+      if (!res.ok || !res.channel) {
+        await sendOrEditMessage(
+          msg.chat.id,
+          `⚠️ <b>${escapeHtml(res.error || 'Could not add channel.')}</b>`,
+          { inline_keyboard: [[{ text: '📢 Channels', callback_data: 'ADMIN:CHANNELS', style: 'danger' }]] },
+        );
+        return;
+      }
+      await sendAdminChannelDetail(
+        msg.chat.id,
+        user,
+        res.channel.chat_id,
+        undefined,
+        res.channel.is_admin ? 'Channel connected & Auto Signal STARTED!' : 'Saved — now promote the bot to Admin in that channel to auto-start.',
+      );
+      return;
+    }
+
+    // Auto-connect forwarded channel posts sent by Owner
+    const forwardedChat = msg.forward_origin?.chat ?? msg.forward_from_chat;
+    if (forwardedChat && (forwardedChat.type === 'channel' || forwardedChat.type === 'supergroup') && isBotOwner(tgId)) {
+      const res = await addOrVerifyTelegramChannel(String(forwardedChat.id), tgId);
+      if (res.ok && res.channel) {
+        await sendAdminChannelDetail(
+          msg.chat.id,
+          user,
+          res.channel.chat_id,
+          undefined,
+          res.channel.is_admin ? 'Detected forwarded channel — Auto Signal STARTED!' : 'Detected forwarded channel — make the bot Admin to start Auto Signal.',
+        );
+        return;
+      }
+    }
+
+    // Capture any Telegram Premium Emojis sent directly by the Owner
+    if (msg.entities && msg.entities.some((e) => e.type === 'custom_emoji')) {
+      const handled = await handleOwnerCustomEmojiMessage(msg.chat.id, user, msg.text, msg.entities);
+      if (handled) return;
+    }
+
+    if (text === '/start' || text === '⚡ Start Bot' || text === 'Start Bot') {
+      await sendToolsMenu(msg.chat.id, lang, true, user);
+      return;
+    }
+
+    if (text === '👑 Get Unlimited' || text === 'Get Unlimited' || text === '/plans') {
+      await sendMembershipGateMessage(msg.chat.id, user, lang);
+      return;
+    }
+
+    if (text === '/profile') {
+      await dispatchTool(msg.chat.id, user, 'RESULTS');
+      return;
+    }
+
+    await sendToolsMenu(msg.chat.id, lang, true, user);
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : 'Unexpected error';
+    await sendOrEditMessage(msg.chat.id, `⚠️ <b>${escapeHtml(errText)}</b>`);
+  }
+}
+
+export { deleteBotCustomEmoji };
+
+function enqueueChatTask(chatId: number, task: () => Promise<void>): void {
+  const prev = chatQueues.get(chatId) ?? Promise.resolve();
+  const next = prev
+    .then(task)
+    .catch((err) => {
+      console.error(`[TelegramBot] Update handler error for chat ${chatId}:`, err instanceof Error ? err.message : err);
+    })
+    .finally(() => {
+      if (chatQueues.get(chatId) === next) {
+        chatQueues.delete(chatId);
+      }
+    });
+  chatQueues.set(chatId, next);
+}
+
+async function pollLoop() {
+  if (pollingActive) return;
+  pollingActive = true;
+  botState.polling = true;
+
+  try {
+    await callTelegramApiRaw('deleteWebhook', { drop_pending_updates: false });
+  } catch {
+    // ignore
+  }
+
+  while (pollingActive) {
+    try {
+      const res = await callTelegramApiRaw<Array<TelegramUpdate & { update_id: number }>>('getUpdates', {
+        offset: pollingOffset,
+        timeout: 20,
+        allowed_updates: ['message', 'callback_query', 'my_chat_member', 'channel_post'],
+      }, 30000);
+
+      if (!res.ok) {
+        botState.lastError = res.description || 'getUpdates failed';
+        await sleepMs(3000);
+        continue;
+      }
+
+      botState.lastPollOkAt = Date.now();
+      botState.lastError = null;
+
+      if (Array.isArray(res.result)) {
+        for (const u of res.result) {
+          pollingOffset = Math.max(pollingOffset, u.update_id + 1);
+          const chatId =
+            u.callback_query?.message?.chat?.id ??
+            u.callback_query?.from?.id ??
+            u.message?.chat?.id ??
+            u.my_chat_member?.chat?.id ??
+            u.channel_post?.chat?.id ??
+            0;
+          enqueueChatTask(chatId, () => handleTelegramUpdate(u));
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'TELEGRAM_CONFLICT_409') {
+        botState.lastError = '409 Conflict (another poller active)';
+        await sleepMs(5000);
+      } else {
+        botState.lastError = err instanceof Error ? err.message : 'Polling exception';
+        await sleepMs(4000);
+      }
+    }
+  }
+}
+
+async function processAutoTradeResults(): Promise<void> {
+  if (!getBotToken()) return;
+  try {
+    await verifyAllPendingSignals();
+    const settled = getUnnotifiedSettledTelegramSignals();
+    for (const sig of settled) {
+      if (!sig.tg_chat_id) continue;
+      if (sig.channel_id) {
+        const ch = getSignalChannel(sig.channel_id);
+        if (ch && ch.post_results === 0) {
+          markSignalTelegramResultSent(sig.id);
+          continue;
+        }
+      }
+      const u = getUserByTelegramId(sig.telegram_id);
+      const lang: 'en' | 'bn' = u?.preferred_lang === 'bn' ? 'bn' : 'en';
+      await sendTradeResultCard(sig.tg_chat_id, sig, lang, sig.tg_message_id ?? undefined);
+    }
+  } catch {
+    // ignore transient loop failure
+  }
+}
+
+export function getTelegramWebhookSecret(): string | null {
+  const token = getBotToken();
+  if (!token) return null;
+  const custom = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  if (custom && custom.length >= 16) return custom;
+  return crypto.createHmac('sha256', 'tg_webhook_secret').update(token).digest('hex').slice(0, 48);
+}
+
+async function isPublicOriginLive(originUrl: string): Promise<{ ok: boolean; status?: number }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch(`${originUrl.replace(/\/+$/, '')}/api/health`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, status: res.status };
+    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    return { ok: Boolean(data?.ok), status: res.status };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function initTelegramBot(): Promise<void> {
+  const token = getBotToken();
+  if (!token) {
+    botState.configured = false;
+    return;
+  }
+
+  botState.configured = true;
+
+  const me = await callTelegramApi<{ id?: number; username?: string }>('getMe');
+  if (me?.id) {
+    botSelfId = me.id;
+  }
+  if (me?.username) {
+    botState.botUsername = me.username;
+  }
+
+  // Global commands: ONLY public user commands (never expose /admin or /emoji globally)
+  await callTelegramApiRaw('setMyCommands', {
+    commands: [
+      { command: 'start', description: 'Open TRADER EYASIN X PRO tools' },
+      { command: 'profile', description: 'View membership status and signal accuracy' },
+      { command: 'plans', description: 'View Weekly ($7) and Monthly ($15) plans' },
+    ],
+  });
+
+  // Owner chat-scoped commands (visible ONLY in the Owner's chat)
+  await syncOwnerTelegramCommands();
+
+  const platformOrigin = getPlatformPublicOrigin();
+  const miniAppUrl = getMiniAppUrl();
+  let miniAppReachable = false;
+  if (miniAppUrl) {
+    const check = await isPublicOriginLive(miniAppUrl);
+    miniAppReachable = check.ok || (Boolean(platformOrigin) && miniAppUrl === platformOrigin && check.status !== 404 && check.status !== 403);
+    if (!miniAppReachable) {
+      botState.lastError = `Public URL (${miniAppUrl}) returned ${check.status ? `HTTP ${check.status}` : 'unreachable'} — deploy/publish first`;
+    }
+  }
+
+  if (miniAppUrl && miniAppReachable) {
+    const menuRes = await callTelegramApi('setChatMenuButton', {
+      menu_button: {
+        type: 'web_app',
+        text: 'Mini App',
+        web_app: { url: miniAppUrl },
+      },
+    });
+    botState.menuConfigured = menuRes !== null;
+    botState.miniAppEnabled = true;
+  } else {
+    const menuRes = await callTelegramApi('setChatMenuButton', {
+      menu_button: { type: 'commands' },
+    });
+    botState.menuConfigured = menuRes !== null;
+    botState.miniAppEnabled = false;
+  }
+
+  const rawWebhook = process.env.TELEGRAM_WEBHOOK_URL?.trim() || platformOrigin;
+  if (rawWebhook && /^https:\/\//i.test(rawWebhook)) {
+    const cleanBase = rawWebhook.replace(/\/+$/, '');
+    const parsedOrigin = (() => {
+      try {
+        return new URL(cleanBase).origin;
+      } catch {
+        return null;
+      }
+    })();
+    const webhookHealth = parsedOrigin ? await isPublicOriginLive(parsedOrigin) : { ok: false };
+    const allowPlatformWebhook = Boolean(
+      platformOrigin && parsedOrigin === platformOrigin && webhookHealth.status !== 404 && webhookHealth.status !== 403,
+    );
+    const webhookUrl = cleanBase.endsWith('/api/telegram/webhook')
+      ? cleanBase
+      : `${cleanBase}/api/telegram/webhook`;
+    const secret = getTelegramWebhookSecret();
+
+    if (webhookHealth.ok || allowPlatformWebhook) {
+      const whRes = await callTelegramApiRaw('setWebhook', {
+        url: webhookUrl,
+        allowed_updates: ['message', 'callback_query', 'my_chat_member', 'channel_post'],
+        ...(secret ? { secret_token: secret } : {}),
+      });
+      if (whRes.ok) {
+        botState.mode = 'webhook';
+        botState.polling = false;
+        botState.lastError = null;
+      } else {
+        botState.mode = 'polling';
+        void pollLoop();
+      }
+    } else {
+      botState.mode = 'polling';
+      botState.lastError = `Webhook URL not live yet (${webhookHealth.status ? `HTTP ${webhookHealth.status}` : 'unreachable'}) — using Polling mode`;
+      void pollLoop();
+    }
+  } else {
+    botState.mode = 'polling';
+    void pollLoop();
+  }
+
+  if (!autoResultTimerStarted) {
+    autoResultTimerStarted = true;
+    setInterval(() => {
+      void processAutoTradeResults();
+    }, 15000);
+  }
+
+  if (!channelTickTimerStarted) {
+    channelTickTimerStarted = true;
+    setInterval(() => {
+      void runChannelAutoSignalTick();
+    }, 20000);
+  }
+}
+
+export function getTelegramBotStatus(): TelegramBotState {
+  return { ...botState };
+}

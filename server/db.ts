@@ -1,0 +1,1285 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export type MembershipPlan = 'NONE' | 'WEEKLY' | 'MONTHLY';
+export type MembershipStatus = 'NONE' | 'ACTIVE' | 'EXPIRED' | 'SUSPENDED';
+export type SignalDirection = 'CALL' | 'PUT';
+export type SignalMode = 'AUTO' | 'MANUAL' | 'FUTURE';
+export type SignalCategory = 'STANDARD' | 'SURE_SHOT';
+export type SignalStatus =
+  | 'PENDING_VERIFICATION'
+  | 'ACCURATE'
+  | 'UNSUCCESSFUL'
+  | 'DRAW'
+  | 'MTG_1_ACCURATE';
+
+export interface UserRow {
+  telegram_id: string;
+  username: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  photo_url: string | null;
+  created_at: number;
+  last_seen_at: number;
+  membership_plan: MembershipPlan;
+  membership_status: MembershipStatus;
+  membership_expires_at: number | null;
+  suspended_reason: string | null;
+  preferred_lang?: string | null;
+  preferred_tf?: number | null;
+  preferred_market_filter?: string | null;
+  preferred_mtg?: number | null;
+}
+
+export interface PaymentRecordRow {
+  id: number;
+  telegram_id: string;
+  username?: string | null;
+  first_name?: string | null;
+  plan: 'WEEKLY' | 'MONTHLY';
+  amount_usd: number;
+  duration_days: number;
+  provider: string;
+  reference_code: string | null;
+  notes: string | null;
+  status: 'PENDING_VERIFICATION' | 'ACTIVATED' | 'EXTENDED' | 'REJECTED';
+  created_at: number;
+  processed_at: number | null;
+  processed_by: string | null;
+}
+
+export interface SignalRow {
+  id: string;
+  telegram_id: string;
+  mode: SignalMode;
+  market_symbol: string;
+  market_name: string;
+  market_type: 'OTC' | 'REAL';
+  direction: SignalDirection;
+  timeframe_sec: number;
+  timeframe_label: string;
+  reference_price: number;
+  precision: number;
+  payout: number;
+  score: number;
+  category: SignalCategory;
+  indicators_json: string;
+  screenshot_svg: string;
+  entry_candle_time: number;
+  expiry_candle_time: number;
+  status: SignalStatus;
+  settlement_price: number | null;
+  mtg_1_used: number;
+  mtg_1_price: number | null;
+  verified_at: number | null;
+  created_at: number;
+  tg_chat_id?: number | null;
+  tg_message_id?: number | null;
+  tg_result_sent?: number;
+  channel_id?: string | null;
+}
+
+export interface SignalChannelRow {
+  chat_id: string;
+  username: string | null;
+  title: string;
+  chat_type: string;
+  added_by_tg_id: string | null;
+  is_admin: number;
+  enabled: number;
+  tf_sec: number;
+  market_filter: 'ALL' | 'OTC' | 'REAL';
+  interval_min: number;
+  allow_mtg: number;
+  post_results: number;
+  last_signal_at: number | null;
+  last_symbol: string | null;
+  signals_sent: number;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ScannerConfigRow {
+  id: number;
+  min_score: number;
+  sure_shot_min_score: number;
+  min_payout: number;
+  min_candles: number;
+  max_staleness_multiplier: number;
+  allow_mtg1: number;
+  payment_gateway_mode: string;
+  updated_at: number;
+}
+
+export interface UserStats {
+  totalSignals: number;
+  verifiedAccurate: number;
+  verifiedUnsuccessful: number;
+  drawSignals: number;
+  pendingSignals: number;
+  accuracyPct: number | null;
+  directAccuracyPct: number | null;
+  mtg1Total: number;
+  mtg1Accurate: number;
+  mtg1Unsuccessful: number;
+  mtg1AccuracyPct: number | null;
+  sureShotTotal: number;
+  sureShotAccurate: number;
+  sureShotDirectAccurate: number;
+  sureShotUnsuccessful: number;
+  sureShotDraw: number;
+  sureShotAccuracyPct: number | null;
+  aiScansCount: number;
+}
+
+const DATA_DIR = process.env.DATA_DIR?.trim()
+  ? path.resolve(process.env.DATA_DIR.trim())
+  : path.resolve(process.cwd(), 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.join(DATA_DIR, 'trader_eyasin.db');
+export const db = new DatabaseSync(DB_PATH);
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+
+  CREATE TABLE IF NOT EXISTS users (
+    telegram_id TEXT PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    last_name TEXT,
+    photo_url TEXT,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    membership_plan TEXT NOT NULL DEFAULT 'NONE',
+    membership_status TEXT NOT NULL DEFAULT 'NONE',
+    membership_expires_at INTEGER,
+    suspended_reason TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS payment_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    amount_usd REAL NOT NULL,
+    duration_days INTEGER NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'MANUAL_ADMIN',
+    reference_code TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'PENDING_VERIFICATION',
+    created_at INTEGER NOT NULL,
+    processed_at INTEGER,
+    processed_by TEXT,
+    FOREIGN KEY (telegram_id) REFERENCES users(telegram_id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS signals (
+    id TEXT PRIMARY KEY,
+    telegram_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    market_symbol TEXT NOT NULL,
+    market_name TEXT NOT NULL,
+    market_type TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    timeframe_sec INTEGER NOT NULL,
+    timeframe_label TEXT NOT NULL,
+    reference_price REAL NOT NULL,
+    precision INTEGER NOT NULL,
+    payout REAL NOT NULL,
+    score REAL NOT NULL,
+    category TEXT NOT NULL,
+    indicators_json TEXT NOT NULL,
+    screenshot_svg TEXT NOT NULL,
+    entry_candle_time INTEGER NOT NULL,
+    expiry_candle_time INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING_VERIFICATION',
+    settlement_price REAL,
+    mtg_1_used INTEGER NOT NULL DEFAULT 0,
+    mtg_1_price REAL,
+    verified_at INTEGER,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (telegram_id) REFERENCES users(telegram_id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_signals_user_created ON signals(telegram_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_signals_status ON signals(status);
+  CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payment_records(telegram_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS scanner_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    min_score INTEGER NOT NULL DEFAULT 72,
+    sure_shot_min_score INTEGER NOT NULL DEFAULT 85,
+    min_payout INTEGER NOT NULL DEFAULT 80,
+    min_candles INTEGER NOT NULL DEFAULT 50,
+    max_staleness_multiplier REAL NOT NULL DEFAULT 2.5,
+    allow_mtg1 INTEGER NOT NULL DEFAULT 1,
+    payment_gateway_mode TEXT NOT NULL DEFAULT 'MANUAL_ADMIN',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS admin_credentials (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    passcode_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    claimed_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS bot_custom_emojis (
+    slot TEXT PRIMARY KEY,
+    emoji_id TEXT NOT NULL,
+    fallback TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS bot_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS signal_channels (
+    chat_id TEXT PRIMARY KEY,
+    username TEXT,
+    title TEXT NOT NULL,
+    chat_type TEXT NOT NULL DEFAULT 'channel',
+    added_by_tg_id TEXT,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    tf_sec INTEGER NOT NULL DEFAULT 60,
+    market_filter TEXT NOT NULL DEFAULT 'ALL',
+    interval_min INTEGER NOT NULL DEFAULT 3,
+    allow_mtg INTEGER NOT NULL DEFAULT 1,
+    post_results INTEGER NOT NULL DEFAULT 1,
+    last_signal_at INTEGER,
+    last_symbol TEXT,
+    signals_sent INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`);
+
+const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+const userColNames = new Set(userCols.map((c) => c.name));
+if (!userColNames.has('preferred_lang')) {
+  db.exec("ALTER TABLE users ADD COLUMN preferred_lang TEXT DEFAULT 'en'");
+}
+if (!userColNames.has('preferred_tf')) {
+  db.exec('ALTER TABLE users ADD COLUMN preferred_tf INTEGER DEFAULT 60');
+}
+if (!userColNames.has('preferred_market_filter')) {
+  db.exec("ALTER TABLE users ADD COLUMN preferred_market_filter TEXT DEFAULT 'ALL'");
+}
+if (!userColNames.has('preferred_mtg')) {
+  db.exec('ALTER TABLE users ADD COLUMN preferred_mtg INTEGER DEFAULT 1');
+}
+if (!userColNames.has('ai_scans_count')) {
+  db.exec('ALTER TABLE users ADD COLUMN ai_scans_count INTEGER NOT NULL DEFAULT 0');
+}
+
+const signalCols = db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>;
+const signalColNames = new Set(signalCols.map((c) => c.name));
+if (!signalColNames.has('tg_chat_id')) {
+  db.exec('ALTER TABLE signals ADD COLUMN tg_chat_id INTEGER');
+}
+if (!signalColNames.has('tg_message_id')) {
+  db.exec('ALTER TABLE signals ADD COLUMN tg_message_id INTEGER');
+}
+if (!signalColNames.has('tg_result_sent')) {
+  db.exec('ALTER TABLE signals ADD COLUMN tg_result_sent INTEGER NOT NULL DEFAULT 0');
+}
+if (!signalColNames.has('hidden_in_history')) {
+  db.exec('ALTER TABLE signals ADD COLUMN hidden_in_history INTEGER NOT NULL DEFAULT 0');
+}
+if (!signalColNames.has('channel_id')) {
+  db.exec('ALTER TABLE signals ADD COLUMN channel_id TEXT');
+}
+
+db.prepare(`
+  INSERT OR IGNORE INTO users (
+    telegram_id, username, first_name, created_at, last_seen_at, membership_plan, membership_status
+  ) VALUES ('CHANNEL_AUTO', 'channel_broadcast', 'Channel Auto Broadcast', ?, ?, 'MONTHLY', 'ACTIVE')
+`).run(Date.now(), Date.now());
+
+const existingConfig = db.prepare('SELECT id FROM scanner_config WHERE id = 1').get();
+if (!existingConfig) {
+  db.prepare(`
+    INSERT INTO scanner_config (
+      id, min_score, sure_shot_min_score, min_payout, min_candles,
+      max_staleness_multiplier, allow_mtg1, payment_gateway_mode, updated_at
+    ) VALUES (1, 72, 85, 80, 50, 2.5, 1, 'MANUAL_ADMIN', ?)
+  `).run(Date.now());
+}
+
+export const MEMBERSHIP_PLANS = {
+  WEEKLY: {
+    id: 'WEEKLY' as const,
+    name: 'Weekly Pro',
+    priceUsd: 7,
+    durationDays: 7,
+  },
+  MONTHLY: {
+    id: 'MONTHLY' as const,
+    name: 'Monthly Pro',
+    priceUsd: 15,
+    durationDays: 30,
+  },
+};
+
+export const FREE_DAILY_LIMITS = {
+  LIVE: 5,
+  FUTURE: 2,
+};
+
+export interface DailySignalQuota {
+  isPaid: boolean;
+  isSuspended: boolean;
+  liveUsedToday: number;
+  liveLimit: number | null;
+  liveRemaining: number | null;
+  futureUsedToday: number;
+  futureLimit: number | null;
+  futureRemaining: number | null;
+  resetsAtUtc: number;
+}
+
+export function getUserDailyQuota(user: UserRow): DailySignalQuota {
+  const now = new Date();
+  const dayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const resetsAtUtc = dayStartMs + 24 * 60 * 60 * 1000;
+  const isSuspended = user.membership_status === 'SUSPENDED';
+  const isPaid =
+    user.membership_status === 'ACTIVE' &&
+    user.membership_expires_at !== null &&
+    user.membership_expires_at > Date.now();
+
+  const row = db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN mode IN ('AUTO', 'MANUAL') THEN 1 ELSE 0 END), 0) AS live_count,
+        COALESCE(SUM(CASE WHEN mode = 'FUTURE' THEN 1 ELSE 0 END), 0) AS future_count
+      FROM signals
+      WHERE telegram_id = ? AND created_at >= ?
+    `)
+    .get(user.telegram_id, dayStartMs) as { live_count: number; future_count: number } | undefined;
+
+  const liveUsedToday = Number(row?.live_count ?? 0);
+  const futureUsedToday = Number(row?.future_count ?? 0);
+
+  return {
+    isPaid,
+    isSuspended,
+    liveUsedToday,
+    liveLimit: isPaid ? null : FREE_DAILY_LIMITS.LIVE,
+    liveRemaining: isPaid ? null : Math.max(0, FREE_DAILY_LIMITS.LIVE - liveUsedToday),
+    futureUsedToday,
+    futureLimit: isPaid ? null : FREE_DAILY_LIMITS.FUTURE,
+    futureRemaining: isPaid ? null : Math.max(0, FREE_DAILY_LIMITS.FUTURE - futureUsedToday),
+    resetsAtUtc,
+  };
+}
+
+function toPlain<T>(row: unknown): T {
+  return Object.assign({}, row) as T;
+}
+
+export function getScannerConfig(): ScannerConfigRow {
+  const row = db.prepare('SELECT * FROM scanner_config WHERE id = 1').get();
+  return toPlain<ScannerConfigRow>(row);
+}
+
+export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' | 'updated_at'>>): ScannerConfigRow {
+  const current = getScannerConfig();
+  const next = {
+    min_score: typeof patch.min_score === 'number' ? Math.max(50, Math.min(98, Math.round(patch.min_score))) : current.min_score,
+    sure_shot_min_score: typeof patch.sure_shot_min_score === 'number' ? Math.max(70, Math.min(99, Math.round(patch.sure_shot_min_score))) : current.sure_shot_min_score,
+    min_payout: typeof patch.min_payout === 'number' ? Math.max(50, Math.min(99, Math.round(patch.min_payout))) : current.min_payout,
+    min_candles: typeof patch.min_candles === 'number' ? Math.max(20, Math.min(300, Math.round(patch.min_candles))) : current.min_candles,
+    max_staleness_multiplier: typeof patch.max_staleness_multiplier === 'number' ? Math.max(1.2, Math.min(10, patch.max_staleness_multiplier)) : current.max_staleness_multiplier,
+    allow_mtg1: typeof patch.allow_mtg1 === 'number' ? (patch.allow_mtg1 ? 1 : 0) : current.allow_mtg1,
+    payment_gateway_mode: typeof patch.payment_gateway_mode === 'string' ? patch.payment_gateway_mode.slice(0, 40) : current.payment_gateway_mode,
+    updated_at: Date.now(),
+  };
+
+  db.prepare(`
+    UPDATE scanner_config
+    SET min_score = ?, sure_shot_min_score = ?, min_payout = ?, min_candles = ?,
+        max_staleness_multiplier = ?, allow_mtg1 = ?, payment_gateway_mode = ?, updated_at = ?
+    WHERE id = 1
+  `).run(
+    next.min_score,
+    next.sure_shot_min_score,
+    next.min_payout,
+    next.min_candles,
+    next.max_staleness_multiplier,
+    next.allow_mtg1,
+    next.payment_gateway_mode,
+    next.updated_at,
+  );
+
+  return getScannerConfig();
+}
+
+export function refreshUserMembershipExpiry(user: UserRow): UserRow {
+  const now = Date.now();
+  if (
+    user.membership_status === 'ACTIVE' &&
+    user.membership_expires_at !== null &&
+    user.membership_expires_at <= now
+  ) {
+    db.prepare(`
+      UPDATE users SET membership_status = 'EXPIRED' WHERE telegram_id = ?
+    `).run(user.telegram_id);
+    return { ...user, membership_status: 'EXPIRED' };
+  }
+  return user;
+}
+
+export function getUserByTelegramId(telegramId: string): UserRow | null {
+  const row = db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(telegramId);
+  if (!row) return null;
+  return refreshUserMembershipExpiry(toPlain<UserRow>(row));
+}
+
+export function upsertTelegramUser(input: {
+  telegram_id: string;
+  username?: string | null;
+  first_name?: string | null;
+  last_name?: string | null;
+  photo_url?: string | null;
+}): UserRow {
+  const now = Date.now();
+  const existing = getUserByTelegramId(input.telegram_id);
+  if (existing) {
+    db.prepare(`
+      UPDATE users
+      SET username = COALESCE(?, username),
+          first_name = COALESCE(?, first_name),
+          last_name = COALESCE(?, last_name),
+          photo_url = COALESCE(?, photo_url),
+          last_seen_at = ?
+      WHERE telegram_id = ?
+    `).run(
+      input.username ?? null,
+      input.first_name ?? null,
+      input.last_name ?? null,
+      input.photo_url ?? null,
+      now,
+      input.telegram_id,
+    );
+    return getUserByTelegramId(input.telegram_id)!;
+  }
+
+  db.prepare(`
+    INSERT INTO users (
+      telegram_id, username, first_name, last_name, photo_url,
+      created_at, last_seen_at, membership_plan, membership_status, membership_expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NONE', 'NONE', NULL)
+  `).run(
+    input.telegram_id,
+    input.username ?? null,
+    input.first_name ?? null,
+    input.last_name ?? null,
+    input.photo_url ?? null,
+    now,
+    now,
+  );
+
+  return getUserByTelegramId(input.telegram_id)!;
+}
+
+export function updateUserPreferences(
+  telegramId: string,
+  prefs: {
+    preferred_lang?: 'en' | 'bn';
+    preferred_tf?: number;
+    preferred_market_filter?: 'ALL' | 'OTC' | 'REAL';
+    preferred_mtg?: number;
+  },
+): UserRow | null {
+  const existing = getUserByTelegramId(telegramId);
+  if (!existing) return null;
+
+  const nextLang = prefs.preferred_lang === 'bn' ? 'bn' : prefs.preferred_lang === 'en' ? 'en' : existing.preferred_lang || 'en';
+  const nextTf = typeof prefs.preferred_tf === 'number' ? prefs.preferred_tf : existing.preferred_tf || 60;
+  const nextFilter =
+    prefs.preferred_market_filter === 'OTC' || prefs.preferred_market_filter === 'REAL' || prefs.preferred_market_filter === 'ALL'
+      ? prefs.preferred_market_filter
+      : existing.preferred_market_filter || 'ALL';
+  const nextMtg =
+    typeof prefs.preferred_mtg === 'number'
+      ? prefs.preferred_mtg
+        ? 1
+        : 0
+      : existing.preferred_mtg ?? 1;
+
+  db.prepare(`
+    UPDATE users
+    SET preferred_lang = ?, preferred_tf = ?, preferred_market_filter = ?, preferred_mtg = ?
+    WHERE telegram_id = ?
+  `).run(nextLang, nextTf, nextFilter, nextMtg, telegramId);
+
+  return getUserByTelegramId(telegramId);
+}
+
+export function getUserTodayOutcomeSummary(telegramId: string): { wins: number; losses: number; draws: number } {
+  const now = new Date();
+  const dayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const rows = db
+    .prepare('SELECT status FROM signals WHERE telegram_id = ? AND created_at >= ?')
+    .all(telegramId, dayStartMs) as Array<{ status: SignalStatus }>;
+
+  let wins = 0;
+  let losses = 0;
+  let draws = 0;
+  for (const r of rows) {
+    if (r.status === 'ACCURATE' || r.status === 'MTG_1_ACCURATE') wins += 1;
+    else if (r.status === 'UNSUCCESSFUL') losses += 1;
+    else if (r.status === 'DRAW') draws += 1;
+  }
+  return { wins, losses, draws };
+}
+
+export function getUserStats(telegramId: string): UserStats {
+  const rows = db
+    .prepare('SELECT status, category, mtg_1_used FROM signals WHERE telegram_id = ?')
+    .all(telegramId) as Array<{ status: SignalStatus; category: SignalCategory; mtg_1_used: number }>;
+
+  let totalSignals = 0;
+  let verifiedAccurate = 0;
+  let verifiedUnsuccessful = 0;
+  let drawSignals = 0;
+  let pendingSignals = 0;
+  let mtg1Total = 0;
+  let mtg1Accurate = 0;
+  let mtg1Unsuccessful = 0;
+  let sureShotTotal = 0;
+  let sureShotAccurate = 0;
+  let sureShotDirectAccurate = 0;
+  let sureShotUnsuccessful = 0;
+  let sureShotDraw = 0;
+
+  for (const r of rows) {
+    totalSignals += 1;
+    if (r.status === 'ACCURATE') verifiedAccurate += 1;
+    else if (r.status === 'MTG_1_ACCURATE') mtg1Accurate += 1;
+    else if (r.status === 'UNSUCCESSFUL') verifiedUnsuccessful += 1;
+    else if (r.status === 'DRAW') drawSignals += 1;
+    else if (r.status === 'PENDING_VERIFICATION') pendingSignals += 1;
+
+    if (r.mtg_1_used === 1) {
+      mtg1Total += 1;
+      if (r.status === 'UNSUCCESSFUL') mtg1Unsuccessful += 1;
+    }
+
+    if (r.category === 'SURE_SHOT') {
+      sureShotTotal += 1;
+      if (r.status === 'ACCURATE') {
+        sureShotDirectAccurate += 1;
+        sureShotAccurate += 1;
+      } else if (r.status === 'MTG_1_ACCURATE') {
+        sureShotAccurate += 1;
+      } else if (r.status === 'UNSUCCESSFUL') {
+        sureShotUnsuccessful += 1;
+      } else if (r.status === 'DRAW') {
+        sureShotDraw += 1;
+      }
+    }
+  }
+
+  const decidedTotal = verifiedAccurate + mtg1Accurate + verifiedUnsuccessful;
+  const accuracyPct = decidedTotal > 0 ? Number((((verifiedAccurate + mtg1Accurate) / decidedTotal) * 100).toFixed(1)) : null;
+  const directAccuracyPct = decidedTotal > 0 ? Number(((verifiedAccurate / decidedTotal) * 100).toFixed(1)) : null;
+
+  const mtgDecided = mtg1Accurate + mtg1Unsuccessful;
+  const mtg1AccuracyPct = mtgDecided > 0 ? Number(((mtg1Accurate / mtgDecided) * 100).toFixed(1)) : null;
+
+  const sureShotDecided = sureShotAccurate + sureShotUnsuccessful;
+  const sureShotAccuracyPct =
+    sureShotDecided > 0 ? Number(((sureShotAccurate / sureShotDecided) * 100).toFixed(1)) : null;
+
+  const scanRow = db.prepare('SELECT ai_scans_count FROM users WHERE telegram_id = ?').get(telegramId) as
+    | { ai_scans_count?: number }
+    | undefined;
+
+  return {
+    totalSignals,
+    verifiedAccurate,
+    verifiedUnsuccessful,
+    drawSignals,
+    pendingSignals,
+    accuracyPct,
+    directAccuracyPct,
+    mtg1Total,
+    mtg1Accurate,
+    mtg1Unsuccessful,
+    mtg1AccuracyPct,
+    sureShotTotal,
+    sureShotAccurate,
+    sureShotDirectAccurate,
+    sureShotUnsuccessful,
+    sureShotDraw,
+    sureShotAccuracyPct,
+    aiScansCount: Number(scanRow?.ai_scans_count ?? 0),
+  };
+}
+
+export function incrementUserAiScanCount(telegramId: string): void {
+  db.prepare('UPDATE users SET ai_scans_count = COALESCE(ai_scans_count, 0) + 1 WHERE telegram_id = ?').run(telegramId);
+}
+
+export function insertSignal(
+  signal: Omit<SignalRow, 'settlement_price' | 'mtg_1_used' | 'mtg_1_price' | 'verified_at'>,
+): SignalRow {
+  db.prepare(`
+    INSERT INTO signals (
+      id, telegram_id, mode, market_symbol, market_name, market_type, direction,
+      timeframe_sec, timeframe_label, reference_price, precision, payout, score,
+      category, indicators_json, screenshot_svg, entry_candle_time, expiry_candle_time,
+      status, created_at, channel_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    signal.id,
+    signal.telegram_id,
+    signal.mode,
+    signal.market_symbol,
+    signal.market_name,
+    signal.market_type,
+    signal.direction,
+    signal.timeframe_sec,
+    signal.timeframe_label,
+    signal.reference_price,
+    signal.precision,
+    signal.payout,
+    signal.score,
+    signal.category,
+    signal.indicators_json,
+    signal.screenshot_svg,
+    signal.entry_candle_time,
+    signal.expiry_candle_time,
+    signal.status,
+    signal.created_at,
+    signal.channel_id ?? null,
+  );
+  const row = db.prepare('SELECT * FROM signals WHERE id = ?').get(signal.id);
+  return toPlain<SignalRow>(row);
+}
+
+export function getUserSignals(telegramId: string, limitCount = 50): SignalRow[] {
+  const rows = db
+    .prepare('SELECT * FROM signals WHERE telegram_id = ? AND COALESCE(hidden_in_history, 0) = 0 ORDER BY created_at DESC LIMIT ?')
+    .all(telegramId, limitCount);
+  return rows.map((r) => toPlain<SignalRow>(r));
+}
+
+export function clearUserSignalsHistory(telegramId: string): void {
+  db.prepare('UPDATE signals SET hidden_in_history = 1 WHERE telegram_id = ?').run(telegramId);
+}
+
+export function getSignalById(signalId: string): SignalRow | null {
+  const row = db.prepare('SELECT * FROM signals WHERE id = ?').get(signalId);
+  return row ? toPlain<SignalRow>(row) : null;
+}
+
+export function setSignalTelegramMessage(signalId: string, chatId: number, messageId: number): void {
+  db.prepare('UPDATE signals SET tg_chat_id = ?, tg_message_id = ?, tg_result_sent = 0 WHERE id = ?').run(
+    chatId,
+    messageId,
+    signalId,
+  );
+}
+
+export function getUnnotifiedSettledTelegramSignals(): SignalRow[] {
+  const rows = db
+    .prepare(`
+      SELECT * FROM signals
+      WHERE tg_chat_id IS NOT NULL
+        AND tg_result_sent = 0
+        AND status != 'PENDING_VERIFICATION'
+      ORDER BY verified_at ASC
+      LIMIT 30
+    `)
+    .all();
+  return rows.map((r) => toPlain<SignalRow>(r));
+}
+
+export function markSignalTelegramResultSent(signalId: string): void {
+  db.prepare('UPDATE signals SET tg_result_sent = 1 WHERE id = ?').run(signalId);
+}
+
+export function getPendingSignals(telegramId?: string): SignalRow[] {
+  const rows = telegramId
+    ? db
+        .prepare("SELECT * FROM signals WHERE telegram_id = ? AND status = 'PENDING_VERIFICATION' ORDER BY created_at ASC LIMIT 25")
+        .all(telegramId)
+    : db
+        .prepare("SELECT * FROM signals WHERE status = 'PENDING_VERIFICATION' ORDER BY created_at ASC LIMIT 50")
+        .all();
+  return rows.map((r) => toPlain<SignalRow>(r));
+}
+
+export function updateSignalOutcome(params: {
+  id: string;
+  status: SignalStatus;
+  settlement_price: number;
+  mtg_1_used: number;
+  mtg_1_price: number | null;
+}): void {
+  db.prepare(`
+    UPDATE signals
+    SET status = ?, settlement_price = ?, mtg_1_used = ?, mtg_1_price = ?, verified_at = ?
+    WHERE id = ?
+  `).run(
+    params.status,
+    params.settlement_price,
+    params.mtg_1_used,
+    params.mtg_1_price,
+    Date.now(),
+    params.id,
+  );
+}
+
+export function createPaymentRequest(input: {
+  telegram_id: string;
+  plan: 'WEEKLY' | 'MONTHLY';
+  reference_code?: string | null;
+  notes?: string | null;
+  provider?: string;
+}): PaymentRecordRow {
+  const planMeta = MEMBERSHIP_PLANS[input.plan];
+  const now = Date.now();
+  const result = db
+    .prepare(`
+      INSERT INTO payment_records (
+        telegram_id, plan, amount_usd, duration_days, provider,
+        reference_code, notes, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING_VERIFICATION', ?)
+    `)
+    .run(
+      input.telegram_id,
+      input.plan,
+      planMeta.priceUsd,
+      planMeta.durationDays,
+      input.provider || 'MANUAL_ADMIN',
+      input.reference_code ?? null,
+      input.notes ?? null,
+      now,
+    );
+
+  const row = db.prepare('SELECT * FROM payment_records WHERE id = ?').get(result.lastInsertRowid);
+  return toPlain<PaymentRecordRow>(row);
+}
+
+export function getUserPayments(telegramId: string): PaymentRecordRow[] {
+  const rows = db
+    .prepare('SELECT * FROM payment_records WHERE telegram_id = ? ORDER BY created_at DESC LIMIT 30')
+    .all(telegramId);
+  return rows.map((r) => toPlain<PaymentRecordRow>(r));
+}
+
+export function adminSearchUsers(queryText: string, statusFilter?: string): UserRow[] {
+  const q = `%${queryText.trim()}%`;
+  let rows: unknown[];
+  if (statusFilter && statusFilter !== 'ALL') {
+    rows = db
+      .prepare(`
+        SELECT * FROM users
+        WHERE telegram_id != 'CHANNEL_AUTO'
+          AND (telegram_id LIKE ? OR COALESCE(username, '') LIKE ? OR COALESCE(first_name, '') LIKE ?)
+          AND membership_status = ?
+        ORDER BY last_seen_at DESC
+        LIMIT 100
+      `)
+      .all(q, q, q, statusFilter);
+  } else {
+    rows = db
+      .prepare(`
+        SELECT * FROM users
+        WHERE telegram_id != 'CHANNEL_AUTO'
+          AND (telegram_id LIKE ? OR COALESCE(username, '') LIKE ? OR COALESCE(first_name, '') LIKE ?)
+        ORDER BY last_seen_at DESC
+        LIMIT 100
+      `)
+      .all(q, q, q);
+  }
+  return rows.map((r) => refreshUserMembershipExpiry(toPlain<UserRow>(r)));
+}
+
+export function adminActivateMembership(params: {
+  telegram_id: string;
+  plan: 'WEEKLY' | 'MONTHLY';
+  duration_days?: number;
+  reference_code?: string | null;
+  notes?: string | null;
+  processed_by: string;
+  payment_id?: number;
+}): { user: UserRow; payment: PaymentRecordRow } {
+  const user = getUserByTelegramId(params.telegram_id);
+  if (!user) {
+    throw new Error('User not found');
+  }
+  const planMeta = MEMBERSHIP_PLANS[params.plan];
+  const days = params.duration_days && params.duration_days > 0 ? Math.min(365, Math.round(params.duration_days)) : planMeta.durationDays;
+  const now = Date.now();
+  const expiresAt = now + days * 24 * 60 * 60 * 1000;
+
+  db.prepare(`
+    UPDATE users
+    SET membership_plan = ?, membership_status = 'ACTIVE', membership_expires_at = ?, suspended_reason = NULL
+    WHERE telegram_id = ?
+  `).run(params.plan, expiresAt, params.telegram_id);
+
+  let paymentRow: PaymentRecordRow;
+  if (params.payment_id) {
+    db.prepare(`
+      UPDATE payment_records
+      SET status = 'ACTIVATED', processed_at = ?, processed_by = ?, notes = COALESCE(?, notes)
+      WHERE id = ? AND telegram_id = ?
+    `).run(now, params.processed_by, params.notes ?? null, params.payment_id, params.telegram_id);
+    const updated = db.prepare('SELECT * FROM payment_records WHERE id = ?').get(params.payment_id);
+    paymentRow = toPlain<PaymentRecordRow>(updated);
+  } else {
+    const res = db
+      .prepare(`
+        INSERT INTO payment_records (
+          telegram_id, plan, amount_usd, duration_days, provider,
+          reference_code, notes, status, created_at, processed_at, processed_by
+        ) VALUES (?, ?, ?, ?, 'MANUAL_ADMIN', ?, ?, 'ACTIVATED', ?, ?, ?)
+      `)
+      .run(
+        params.telegram_id,
+        params.plan,
+        planMeta.priceUsd,
+        days,
+        params.reference_code ?? null,
+        params.notes ?? 'Manual admin activation',
+        now,
+        now,
+        params.processed_by,
+      );
+    const inserted = db.prepare('SELECT * FROM payment_records WHERE id = ?').get(res.lastInsertRowid);
+    paymentRow = toPlain<PaymentRecordRow>(inserted);
+  }
+
+  return {
+    user: getUserByTelegramId(params.telegram_id)!,
+    payment: paymentRow,
+  };
+}
+
+export function adminExtendMembership(params: {
+  telegram_id: string;
+  add_days: number;
+  notes?: string | null;
+  processed_by: string;
+}): { user: UserRow; payment: PaymentRecordRow } {
+  const user = getUserByTelegramId(params.telegram_id);
+  if (!user) {
+    throw new Error('User not found');
+  }
+  const days = Math.max(1, Math.min(365, Math.round(params.add_days)));
+  const now = Date.now();
+  const baseTime =
+    user.membership_status === 'ACTIVE' && user.membership_expires_at && user.membership_expires_at > now
+      ? user.membership_expires_at
+      : now;
+  const newExpiry = baseTime + days * 24 * 60 * 60 * 1000;
+  const plan: 'WEEKLY' | 'MONTHLY' =
+    user.membership_plan === 'MONTHLY' || days >= 20 ? 'MONTHLY' : 'WEEKLY';
+
+  db.prepare(`
+    UPDATE users
+    SET membership_plan = ?, membership_status = 'ACTIVE', membership_expires_at = ?, suspended_reason = NULL
+    WHERE telegram_id = ?
+  `).run(plan, newExpiry, params.telegram_id);
+
+  const res = db
+    .prepare(`
+      INSERT INTO payment_records (
+        telegram_id, plan, amount_usd, duration_days, provider,
+        reference_code, notes, status, created_at, processed_at, processed_by
+      ) VALUES (?, ?, ?, ?, 'MANUAL_ADMIN', NULL, ?, 'EXTENDED', ?, ?, ?)
+    `)
+    .run(
+      params.telegram_id,
+      plan,
+      0,
+      days,
+      params.notes ?? `Extended by ${days} days`,
+      now,
+      now,
+      params.processed_by,
+    );
+
+  const inserted = db.prepare('SELECT * FROM payment_records WHERE id = ?').get(res.lastInsertRowid);
+  return {
+    user: getUserByTelegramId(params.telegram_id)!,
+    payment: toPlain<PaymentRecordRow>(inserted),
+  };
+}
+
+export function adminSuspendMembership(params: {
+  telegram_id: string;
+  reason?: string | null;
+}): UserRow {
+  const user = getUserByTelegramId(params.telegram_id);
+  if (!user) throw new Error('User not found');
+  db.prepare(`
+    UPDATE users SET membership_status = 'SUSPENDED', suspended_reason = ? WHERE telegram_id = ?
+  `).run(params.reason ?? 'Suspended by administrator', params.telegram_id);
+  return getUserByTelegramId(params.telegram_id)!;
+}
+
+export function adminChangePlan(params: {
+  telegram_id: string;
+  plan: MembershipPlan;
+}): UserRow {
+  const user = getUserByTelegramId(params.telegram_id);
+  if (!user) throw new Error('User not found');
+
+  if (params.plan === 'NONE') {
+    db.prepare(`
+      UPDATE users
+      SET membership_plan = 'NONE', membership_status = 'NONE', membership_expires_at = NULL
+      WHERE telegram_id = ?
+    `).run(params.telegram_id);
+  } else {
+    db.prepare(`
+      UPDATE users SET membership_plan = ? WHERE telegram_id = ?
+    `).run(params.plan, params.telegram_id);
+  }
+  return getUserByTelegramId(params.telegram_id)!;
+}
+
+export function adminListPaymentRecords(limitCount = 100): PaymentRecordRow[] {
+  const rows = db
+    .prepare(`
+      SELECT p.*, u.username, u.first_name
+      FROM payment_records p
+      LEFT JOIN users u ON p.telegram_id = u.telegram_id
+      ORDER BY p.created_at DESC
+      LIMIT ?
+    `)
+    .all(limitCount);
+  return rows.map((r) => toPlain<PaymentRecordRow>(r));
+}
+
+export function adminRejectPayment(paymentId: number, processedBy: string): PaymentRecordRow {
+  const now = Date.now();
+  db.prepare(`
+    UPDATE payment_records SET status = 'REJECTED', processed_at = ?, processed_by = ? WHERE id = ?
+  `).run(now, processedBy, paymentId);
+  const row = db.prepare('SELECT * FROM payment_records WHERE id = ?').get(paymentId);
+  if (!row) throw new Error('Payment record not found');
+  return toPlain<PaymentRecordRow>(row);
+}
+
+export interface BotEmojiSlotMeta {
+  slot: string;
+  label: string;
+  defaultFallback: string;
+  matchFallbacks: string[];
+}
+
+export const BOT_EMOJI_SLOTS: BotEmojiSlotMeta[] = [
+  { slot: 'brand', label: '💎 Brand / Start Bot', defaultFallback: '💎', matchFallbacks: ['💎', '🚀', '✨', '💠'] },
+  { slot: 'crown', label: '👑 VIP / Get Unlimited', defaultFallback: '👑', matchFallbacks: ['👑', '🔥', '⭐', '🌟'] },
+  { slot: 'live', label: '⚡ Live Signal', defaultFallback: '⚡', matchFallbacks: ['⚡', '🌩', '💥'] },
+  { slot: 'auto', label: '🤖 Auto Signal', defaultFallback: '🤖', matchFallbacks: ['🤖', '🧠', '🛸'] },
+  { slot: 'future', label: '🔮 Future Signal', defaultFallback: '🔮', matchFallbacks: ['🔮', '🪄', '🌙'] },
+  { slot: 'checker', label: '🔍 Checker', defaultFallback: '🔍', matchFallbacks: ['🔍', '🔎', '🧪'] },
+  { slot: 'perf', label: '🏆 Performance', defaultFallback: '🏆', matchFallbacks: ['🏆', '🥇', '🎖'] },
+  { slot: 'volatility', label: '📊 Volatility', defaultFallback: '📊', matchFallbacks: ['📊', '📉', '📶'] },
+  { slot: 'pulse', label: '📡 Market Pulse', defaultFallback: '📡', matchFallbacks: ['📡', '📻', '🌐'] },
+  { slot: 'results', label: '📈 My Results', defaultFallback: '📈', matchFallbacks: ['📈', '💹', '🪙'] },
+  { slot: 'pair', label: '🎯 Pair Insight', defaultFallback: '🎯', matchFallbacks: ['🎯', '🧭', '📌'] },
+  { slot: 'payout', label: '💰 Live Payouts', defaultFallback: '💰', matchFallbacks: ['💰', '💵', '💸', '🤑'] },
+  { slot: 'settings', label: '⚙️ Settings', defaultFallback: '⚙️', matchFallbacks: ['⚙️', '⚙', '🔧', '🛠'] },
+  { slot: 'back', label: '🏠 Main Menu / Back', defaultFallback: '🏠', matchFallbacks: ['🏠', '⬅️', '🔙', '➡️'] },
+  { slot: 'win', label: '🏆 WIN Celebration', defaultFallback: '🏆', matchFallbacks: ['🏆', '🎉', '🥳', '✅'] },
+  { slot: 'loss', label: '💔 LOSS', defaultFallback: '💔', matchFallbacks: ['💔', '❌', '🥀'] },
+  { slot: 'call', label: '🟢 CALL / Up', defaultFallback: '🟢', matchFallbacks: ['🟢', '✅', '🟩', '⬆️'] },
+  { slot: 'put', label: '🔴 PUT / Down', defaultFallback: '🔴', matchFallbacks: ['🔴', '🔻', '🟥', '⬇️'] },
+  { slot: 'clock', label: '🕒 Entry Time', defaultFallback: '🕒', matchFallbacks: ['🕒', '⏱', '⏰', '⏳'] },
+  { slot: 'shield', label: '🛡 MTG Shield', defaultFallback: '🛡', matchFallbacks: ['🛡', '🛡️', '🔒'] },
+];
+
+export interface BotCustomEmojiRow {
+  slot: string;
+  emoji_id: string;
+  fallback: string;
+  updated_at: number;
+}
+
+export function getBotCustomEmojis(): Record<string, BotCustomEmojiRow> {
+  const rows = db.prepare('SELECT slot, emoji_id, fallback, updated_at FROM bot_custom_emojis').all();
+  const map: Record<string, BotCustomEmojiRow> = {};
+  for (const r of rows) {
+    const plain = toPlain<BotCustomEmojiRow>(r);
+    map[plain.slot] = plain;
+  }
+  return map;
+}
+
+export function setBotCustomEmoji(slot: string, emojiId: string, fallback: string): void {
+  const cleanId = emojiId.trim();
+  const cleanFallback = (fallback || '✨').trim().slice(0, 8);
+  if (!/^\d{10,25}$/.test(cleanId)) {
+    throw new Error('Invalid Telegram custom_emoji_id format');
+  }
+  db.prepare(`
+    INSERT INTO bot_custom_emojis (slot, emoji_id, fallback, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(slot) DO UPDATE SET
+      emoji_id = excluded.emoji_id,
+      fallback = excluded.fallback,
+      updated_at = excluded.updated_at
+  `).run(slot, cleanId, cleanFallback, Date.now());
+}
+
+export function deleteBotCustomEmoji(slot: string): void {
+  db.prepare('DELETE FROM bot_custom_emojis WHERE slot = ?').run(slot);
+}
+
+export function resetBotCustomEmojis(): void {
+  db.prepare('DELETE FROM bot_custom_emojis').run();
+}
+
+export function getBotSetting(key: string): string | null {
+  const row = db.prepare('SELECT value FROM bot_settings WHERE key = ?').get(key) as { value: string } | undefined;
+  return row ? row.value : null;
+}
+
+export function setBotSetting(key: string, value: string): void {
+  db.prepare(`
+    INSERT INTO bot_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(key, value, Date.now());
+}
+
+export function getSignalChannel(chatId: string): SignalChannelRow | null {
+  const row = db.prepare('SELECT * FROM signal_channels WHERE chat_id = ?').get(chatId);
+  return row ? toPlain<SignalChannelRow>(row) : null;
+}
+
+export function listSignalChannels(): SignalChannelRow[] {
+  const rows = db.prepare('SELECT * FROM signal_channels ORDER BY created_at DESC').all();
+  return rows.map((r) => toPlain<SignalChannelRow>(r));
+}
+
+export function listActiveSignalChannels(): SignalChannelRow[] {
+  const rows = db
+    .prepare('SELECT * FROM signal_channels WHERE is_admin = 1 AND enabled = 1 ORDER BY created_at ASC')
+    .all();
+  return rows.map((r) => toPlain<SignalChannelRow>(r));
+}
+
+export function upsertSignalChannel(input: {
+  chat_id: string;
+  username?: string | null;
+  title: string;
+  chat_type?: string;
+  added_by_tg_id?: string | null;
+  is_admin: number;
+  enabled?: number;
+  last_error?: string | null;
+}): { channel: SignalChannelRow; newlyActivated: boolean } {
+  const now = Date.now();
+  const cleanId = String(input.chat_id).trim();
+  const isAdmin = input.is_admin ? 1 : 0;
+  const existing = getSignalChannel(cleanId);
+
+  if (existing) {
+    const becameAdmin = existing.is_admin === 0 && isAdmin === 1;
+    const nextEnabled = isAdmin === 0
+      ? 0
+      : input.enabled !== undefined
+        ? (input.enabled ? 1 : 0)
+        : becameAdmin
+          ? 1
+          : existing.enabled;
+
+    db.prepare(`
+      UPDATE signal_channels
+      SET username = COALESCE(?, username),
+          title = ?,
+          chat_type = COALESCE(?, chat_type),
+          added_by_tg_id = COALESCE(?, added_by_tg_id),
+          is_admin = ?,
+          enabled = ?,
+          last_error = ?,
+          updated_at = ?
+      WHERE chat_id = ?
+    `).run(
+      input.username ?? null,
+      input.title || existing.title,
+      input.chat_type ?? existing.chat_type,
+      input.added_by_tg_id ?? null,
+      isAdmin,
+      nextEnabled,
+      isAdmin === 1 ? null : (input.last_error ?? existing.last_error),
+      now,
+      cleanId,
+    );
+
+    const updated = getSignalChannel(cleanId)!;
+    return {
+      channel: updated,
+      newlyActivated: (becameAdmin || existing.enabled === 0) && updated.is_admin === 1 && updated.enabled === 1,
+    };
+  }
+
+  const initialEnabled = isAdmin === 1 ? (input.enabled !== undefined ? (input.enabled ? 1 : 0) : 1) : 0;
+  db.prepare(`
+    INSERT INTO signal_channels (
+      chat_id, username, title, chat_type, added_by_tg_id, is_admin, enabled,
+      tf_sec, market_filter, interval_min, allow_mtg, post_results,
+      last_signal_at, last_symbol, signals_sent, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 60, 'ALL', 3, 1, 1, NULL, NULL, 0, ?, ?, ?)
+  `).run(
+    cleanId,
+    input.username ?? null,
+    input.title || cleanId,
+    input.chat_type || 'channel',
+    input.added_by_tg_id ?? null,
+    isAdmin,
+    initialEnabled,
+    isAdmin === 1 ? null : (input.last_error ?? null),
+    now,
+    now,
+  );
+
+  const created = getSignalChannel(cleanId)!;
+  return {
+    channel: created,
+    newlyActivated: created.is_admin === 1 && created.enabled === 1,
+  };
+}
+
+export function updateSignalChannelSettings(
+  chatId: string,
+  patch: {
+    enabled?: number;
+    tf_sec?: number;
+    market_filter?: 'ALL' | 'OTC' | 'REAL';
+    interval_min?: number;
+    allow_mtg?: number;
+    post_results?: number;
+    is_admin?: number;
+    last_error?: string | null;
+  },
+): SignalChannelRow | null {
+  const existing = getSignalChannel(chatId);
+  if (!existing) return null;
+
+  const allowedTfs = new Set([30, 60, 120, 300, 900, 3600]);
+  const nextIsAdmin = typeof patch.is_admin === 'number' ? (patch.is_admin ? 1 : 0) : existing.is_admin;
+  let nextEnabled = typeof patch.enabled === 'number' ? (patch.enabled ? 1 : 0) : existing.enabled;
+  if (nextIsAdmin === 0) {
+    nextEnabled = 0;
+  }
+
+  const nextTf = typeof patch.tf_sec === 'number' && allowedTfs.has(patch.tf_sec) ? patch.tf_sec : existing.tf_sec;
+  const nextFilter =
+    patch.market_filter === 'OTC' || patch.market_filter === 'REAL' || patch.market_filter === 'ALL'
+      ? patch.market_filter
+      : existing.market_filter;
+  const nextInterval =
+    typeof patch.interval_min === 'number' && Number.isFinite(patch.interval_min)
+      ? Math.max(1, Math.min(60, Math.round(patch.interval_min)))
+      : existing.interval_min;
+  const nextMtg = typeof patch.allow_mtg === 'number' ? (patch.allow_mtg ? 1 : 0) : existing.allow_mtg;
+  const nextPostResults = typeof patch.post_results === 'number' ? (patch.post_results ? 1 : 0) : existing.post_results;
+  const nextError = patch.last_error !== undefined ? patch.last_error : existing.last_error;
+
+  db.prepare(`
+    UPDATE signal_channels
+    SET is_admin = ?, enabled = ?, tf_sec = ?, market_filter = ?, interval_min = ?,
+        allow_mtg = ?, post_results = ?, last_error = ?, updated_at = ?
+    WHERE chat_id = ?
+  `).run(nextIsAdmin, nextEnabled, nextTf, nextFilter, nextInterval, nextMtg, nextPostResults, nextError, Date.now(), chatId);
+
+  return getSignalChannel(chatId);
+}
+
+export function markChannelSignalDispatched(chatId: string, symbol: string): void {
+  const now = Date.now();
+  db.prepare(`
+    UPDATE signal_channels
+    SET last_signal_at = ?, last_symbol = ?, signals_sent = signals_sent + 1, last_error = NULL, updated_at = ?
+    WHERE chat_id = ?
+  `).run(now, symbol, now, chatId);
+}
+
+export function markChannelError(chatId: string, errMsg: string | null): void {
+  db.prepare('UPDATE signal_channels SET last_error = ?, updated_at = ? WHERE chat_id = ?').run(errMsg, Date.now(), chatId);
+}
+
+export function deleteSignalChannel(chatId: string): boolean {
+  const res = db.prepare('DELETE FROM signal_channels WHERE chat_id = ?').run(chatId);
+  return Number(res.changes ?? 0) > 0;
+}
+
+export interface PlatformSummary {
+  totalUsers: number;
+  activeProUsers: number;
+  suspendedUsers: number;
+  pendingPayments: number;
+  totalSignals: number;
+  totalWins: number;
+  totalLosses: number;
+  totalPendingSignals: number;
+}
+
+export function getPlatformSummary(): PlatformSummary {
+  const now = Date.now();
+  const userAgg = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total_users,
+        COALESCE(SUM(CASE WHEN membership_status = 'ACTIVE' AND membership_expires_at > ? THEN 1 ELSE 0 END), 0) AS active_pro,
+        COALESCE(SUM(CASE WHEN membership_status = 'SUSPENDED' THEN 1 ELSE 0 END), 0) AS suspended
+      FROM users
+      WHERE telegram_id != 'CHANNEL_AUTO'
+    `)
+    .get(now) as { total_users: number; active_pro: number; suspended: number };
+
+  const payAgg = db
+    .prepare(`
+      SELECT COALESCE(COUNT(*), 0) AS pending_payments
+      FROM payment_records
+      WHERE status = 'PENDING_VERIFICATION'
+    `)
+    .get() as { pending_payments: number };
+
+  const sigAgg = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total_signals,
+        COALESCE(SUM(CASE WHEN status IN ('ACCURATE', 'MTG_1_ACCURATE') THEN 1 ELSE 0 END), 0) AS total_wins,
+        COALESCE(SUM(CASE WHEN status = 'UNSUCCESSFUL' THEN 1 ELSE 0 END), 0) AS total_losses,
+        COALESCE(SUM(CASE WHEN status = 'PENDING_VERIFICATION' THEN 1 ELSE 0 END), 0) AS total_pending
+      FROM signals
+    `)
+    .get() as { total_signals: number; total_wins: number; total_losses: number; total_pending: number };
+
+  return {
+    totalUsers: Number(userAgg?.total_users ?? 0),
+    activeProUsers: Number(userAgg?.active_pro ?? 0),
+    suspendedUsers: Number(userAgg?.suspended ?? 0),
+    pendingPayments: Number(payAgg?.pending_payments ?? 0),
+    totalSignals: Number(sigAgg?.total_signals ?? 0),
+    totalWins: Number(sigAgg?.total_wins ?? 0),
+    totalLosses: Number(sigAgg?.total_losses ?? 0),
+    totalPendingSignals: Number(sigAgg?.total_pending ?? 0),
+  };
+}
+

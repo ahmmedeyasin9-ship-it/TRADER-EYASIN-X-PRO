@@ -1,0 +1,356 @@
+import type {
+  AdminUserItem,
+  AiChartScanResult,
+  CheckListResponse,
+  DailySignalQuota,
+  EconomicCalendarResponse,
+  FutureBatchResponse,
+  LiveCandlesResponse,
+  MarketInfo,
+  MembershipPlan,
+  PaymentRecord,
+  PublicConfig,
+  ScanResponse,
+  ScannerConfigFull,
+  SignalChannelItem,
+  SignalRecord,
+  UserProfile,
+  UserStats,
+} from './types';
+
+let userBearerToken: string | null = null;
+let adminBearerToken: string | null = null;
+
+export function setUserToken(token: string | null) {
+  userBearerToken = token;
+}
+
+export function getUserToken(): string | null {
+  return userBearerToken;
+}
+
+export function setAdminToken(token: string | null) {
+  adminBearerToken = token;
+}
+
+export function getAdminToken(): string | null {
+  return adminBearerToken;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+  tokenType: 'user' | 'admin' | 'none' = 'user',
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (tokenType === 'user' && userBearerToken) {
+    headers.set('Authorization', `Bearer ${userBearerToken}`);
+  } else if (tokenType === 'admin' && adminBearerToken) {
+    headers.set('Authorization', `Bearer ${adminBearerToken}`);
+  }
+
+  const res = await fetch(url, { ...options, headers });
+  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; code?: string };
+  if (!res.ok || data.ok === false) {
+    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data.code);
+  }
+  return data as T;
+}
+
+export function getTelegramWebApp() {
+  return (window as unknown as {
+    Telegram?: {
+      WebApp?: {
+        initData?: string;
+        initDataUnsafe?: {
+          user?: {
+            id: number;
+            username?: string;
+            first_name?: string;
+            last_name?: string;
+            photo_url?: string;
+          };
+        };
+        ready?: () => void;
+        expand?: () => void;
+        setHeaderColor?: (c: string) => void;
+        setBackgroundColor?: (c: string) => void;
+      };
+    };
+  }).Telegram?.WebApp;
+}
+
+export const api = {
+  getConfig: () => requestJson<PublicConfig & { ok: true }>('/api/config', {}, 'none'),
+
+  authTelegram: (payload: {
+    initData?: string;
+    telegram_id?: string;
+    username?: string;
+    first_name?: string;
+    last_name?: string;
+    photo_url?: string;
+  }) =>
+    requestJson<{
+      ok: true;
+      token: string;
+      user: UserProfile;
+      stats: UserStats;
+      payments: PaymentRecord[];
+      quota?: DailySignalQuota;
+    }>('/api/auth/telegram', { method: 'POST', body: JSON.stringify(payload) }, 'none'),
+
+  getProfile: () =>
+    requestJson<{
+      ok: true;
+      user: UserProfile;
+      stats: UserStats;
+      payments: PaymentRecord[];
+      signals: SignalRecord[];
+      quota?: DailySignalQuota;
+    }>('/api/profile'),
+
+  getMarkets: () =>
+    requestJson<{ ok: true; activeAsset: string | null; markets: MarketInfo[] }>('/api/markets'),
+
+  getCandles: (symbol: string, tfSec = 60, limit = 70) =>
+    requestJson<LiveCandlesResponse>(
+      `/api/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(String(tfSec))}&limit=${encodeURIComponent(String(limit))}`,
+    ),
+
+  getNews: (refresh = false) =>
+    requestJson<EconomicCalendarResponse>(`/api/news${refresh ? '?refresh=1' : ''}`, {}, 'none'),
+
+  runAiScan: (body: {
+    imageBase64: string;
+    mimeType: string;
+    engineMode?: 'AUTO' | 'LOCAL';
+    optionalSymbol?: string;
+    optionalTfSec?: number;
+    localMetrics?: import('./types').LocalChartPixelMetrics;
+  }) =>
+    requestJson<{ ok: true; analysis: AiChartScanResult; stats: UserStats; quota?: DailySignalQuota }>(
+      '/api/scanner/ai-scan',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+
+  runAutoScan: (body: { tfSec: number; marketFilter: 'ALL' | 'OTC' | 'REAL'; recordTopSignal?: boolean }) =>
+    requestJson<ScanResponse>('/api/scanner/auto', { method: 'POST', body: JSON.stringify(body) }),
+
+  runManualScan: (body: { symbol: string; tfSec: number; recordSignal?: boolean }) =>
+    requestJson<ScanResponse>('/api/scanner/manual', { method: 'POST', body: JSON.stringify(body) }),
+
+  runFutureScan: (body: {
+    symbol?: string;
+    tfSec: number;
+    marketFilter: 'ALL' | 'OTC' | 'REAL';
+    recordSignal?: boolean;
+  }) => requestJson<ScanResponse>('/api/scanner/future', { method: 'POST', body: JSON.stringify(body) }),
+
+  runFutureBatch: (body: {
+    tfSec: number;
+    count: number;
+    gap: 'TIGHT' | 'BALANCED' | 'WIDE';
+    marketFilter?: 'ALL' | 'OTC' | 'REAL';
+  }) => requestJson<FutureBatchResponse>('/api/scanner/future-batch', { method: 'POST', body: JSON.stringify(body) }),
+
+  checkSignalList: (body: { text: string; dateMode: 'AUTO' | 'TODAY' | 'YESTERDAY' }) =>
+    requestJson<CheckListResponse>('/api/scanner/check-list', { method: 'POST', body: JSON.stringify(body) }),
+
+  getSignals: () =>
+    requestJson<{ ok: true; signals: SignalRecord[]; stats: UserStats }>('/api/signals'),
+
+  verifySignals: () =>
+    requestJson<{ ok: true; verifiedCount: number; signals: SignalRecord[]; stats: UserStats }>(
+      '/api/signals/verify',
+      { method: 'POST' },
+    ),
+
+  clearSignals: () =>
+    requestJson<{ ok: true; signals: SignalRecord[]; stats: UserStats }>('/api/signals', {
+      method: 'DELETE',
+    }),
+
+  requestMembership: (body: { plan: 'WEEKLY' | 'MONTHLY'; reference_code?: string; notes?: string }) =>
+    requestJson<{ ok: true; payment: PaymentRecord; message: string }>('/api/membership/request', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Admin APIs
+  getAdminStatus: () =>
+    requestJson<{ ok: true; envConfigured: boolean; claimed: boolean }>('/api/admin/status', {}, 'none'),
+
+  claimAdmin: (passcode: string) =>
+    requestJson<{ ok: true; token: string }>(
+      '/api/admin/claim',
+      { method: 'POST', body: JSON.stringify({ passcode }) },
+      'none',
+    ),
+
+  loginAdmin: (passcode: string) =>
+    requestJson<{ ok: true; token: string }>(
+      '/api/admin/login',
+      { method: 'POST', body: JSON.stringify({ passcode }) },
+      'none',
+    ),
+
+  adminSearchUsers: (q: string, status: string) =>
+    requestJson<{ ok: true; users: AdminUserItem[] }>(
+      `/api/admin/users?q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}`,
+      {},
+      'admin',
+    ),
+
+  adminActivateUser: (
+    telegramId: string,
+    body: {
+      plan: 'WEEKLY' | 'MONTHLY';
+      duration_days?: number;
+      reference_code?: string;
+      notes?: string;
+      payment_id?: number;
+    },
+  ) =>
+    requestJson<{ ok: true; user: UserProfile; payment: PaymentRecord }>(
+      `/api/admin/users/${encodeURIComponent(telegramId)}/activate`,
+      { method: 'POST', body: JSON.stringify(body) },
+      'admin',
+    ),
+
+  adminExtendUser: (telegramId: string, body: { add_days: number; notes?: string }) =>
+    requestJson<{ ok: true; user: UserProfile; payment: PaymentRecord }>(
+      `/api/admin/users/${encodeURIComponent(telegramId)}/extend`,
+      { method: 'POST', body: JSON.stringify(body) },
+      'admin',
+    ),
+
+  adminSuspendUser: (telegramId: string, reason?: string) =>
+    requestJson<{ ok: true; user: UserProfile }>(
+      `/api/admin/users/${encodeURIComponent(telegramId)}/suspend`,
+      { method: 'POST', body: JSON.stringify({ reason }) },
+      'admin',
+    ),
+
+  adminChangePlan: (telegramId: string, plan: MembershipPlan) =>
+    requestJson<{ ok: true; user: UserProfile }>(
+      `/api/admin/users/${encodeURIComponent(telegramId)}/plan`,
+      { method: 'POST', body: JSON.stringify({ plan }) },
+      'admin',
+    ),
+
+  adminGetPayments: () =>
+    requestJson<{ ok: true; payments: PaymentRecord[] }>('/api/admin/payments', {}, 'admin'),
+
+  adminRejectPayment: (paymentId: number) =>
+    requestJson<{ ok: true; payment: PaymentRecord }>(
+      `/api/admin/payments/${paymentId}/reject`,
+      { method: 'POST' },
+      'admin',
+    ),
+
+  adminGetConfig: () =>
+    requestJson<{ ok: true; config: ScannerConfigFull }>('/api/admin/config', {}, 'admin'),
+
+  adminUpdateConfig: (patch: Partial<ScannerConfigFull>) =>
+    requestJson<{ ok: true; config: ScannerConfigFull }>(
+      '/api/admin/config',
+      { method: 'PUT', body: JSON.stringify(patch) },
+      'admin',
+    ),
+
+  adminGetCustomEmojis: () =>
+    requestJson<{
+      ok: true;
+      ownerTelegramId: string;
+      slots: Array<{ slot: string; label: string; defaultFallback: string }>;
+      emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
+    }>('/api/admin/custom-emojis', {}, 'admin'),
+
+  adminSetEmojiOwner: (telegramId: string) =>
+    requestJson<{ ok: true; ownerTelegramId: string }>(
+      '/api/admin/custom-emojis/owner',
+      { method: 'POST', body: JSON.stringify({ telegram_id: telegramId }) },
+      'admin',
+    ),
+
+  adminUpdateCustomEmoji: (slot: string, emojiId: string, fallback: string) =>
+    requestJson<{ ok: true; emojis: Record<string, { slot: string; emoji_id: string; fallback: string }> }>(
+      `/api/admin/custom-emojis/${encodeURIComponent(slot)}`,
+      { method: 'PUT', body: JSON.stringify({ emoji_id: emojiId, fallback }) },
+      'admin',
+    ),
+
+  adminResetCustomEmojis: () =>
+    requestJson<{ ok: true; emojis: Record<string, { slot: string; emoji_id: string; fallback: string }> }>(
+      '/api/admin/custom-emojis/reset',
+      { method: 'POST' },
+      'admin',
+    ),
+
+  adminGetChannels: () =>
+    requestJson<{ ok: true; botUsername: string | null; channels: SignalChannelItem[] }>(
+      '/api/admin/channels',
+      {},
+      'admin',
+    ),
+
+  adminAddChannel: (channelInput: string) =>
+    requestJson<{ ok: true; channel: SignalChannelItem; newlyActivated: boolean; channels: SignalChannelItem[] }>(
+      '/api/admin/channels',
+      { method: 'POST', body: JSON.stringify({ channel_input: channelInput }) },
+      'admin',
+    ),
+
+  adminUpdateChannel: (
+    chatId: string,
+    patch: Partial<
+      Pick<SignalChannelItem, 'enabled' | 'tf_sec' | 'market_filter' | 'interval_min' | 'allow_mtg' | 'post_results'>
+    >,
+  ) =>
+    requestJson<{ ok: true; channel: SignalChannelItem; channels: SignalChannelItem[] }>(
+      `/api/admin/channels/${encodeURIComponent(chatId)}`,
+      { method: 'PUT', body: JSON.stringify(patch) },
+      'admin',
+    ),
+
+  adminVerifyChannel: (chatId: string) =>
+    requestJson<{ ok: true; channel: SignalChannelItem; newlyActivated: boolean; channels: SignalChannelItem[] }>(
+      `/api/admin/channels/${encodeURIComponent(chatId)}/verify`,
+      { method: 'POST' },
+      'admin',
+    ),
+
+  adminSendChannelSignalNow: (chatId: string) =>
+    requestJson<{
+      ok: true;
+      sent: boolean;
+      status: 'SENT' | 'NO_VALID_SIGNAL' | 'ERROR';
+      message: string;
+      channels: SignalChannelItem[];
+    }>(
+      `/api/admin/channels/${encodeURIComponent(chatId)}/send-now`,
+      { method: 'POST' },
+      'admin',
+    ),
+
+  adminDeleteChannel: (chatId: string) =>
+    requestJson<{ ok: true; channels: SignalChannelItem[] }>(
+      `/api/admin/channels/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE' },
+      'admin',
+    ),
+};

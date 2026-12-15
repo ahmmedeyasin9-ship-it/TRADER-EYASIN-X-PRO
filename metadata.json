@@ -1,0 +1,6 @@
+{
+  "name": "TRADER EYASIN X PRO",
+  "description": "Multi-Market Intelligent Analysis System and Telegram Mini App for OTC and Real Market candlestick, momentum, volatility, and support/resistance scoring.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
