@@ -767,10 +767,10 @@ export function AdminView({ t, onMembershipChanged }: Props) {
               />
             </label>
             <label className="space-y-1.5">
-              <span className="text-slate-400 block">Minimum Payout % (50-99)</span>
+              <span className="text-slate-400 block">Minimum Payout % (40-99, &lt;80 allowed)</span>
               <input
                 type="number"
-                min={50}
+                min={40}
                 max={99}
                 value={scannerCfg.min_payout}
                 onChange={(e) => setScannerCfg({ ...scannerCfg, min_payout: Number(e.target.value) })}

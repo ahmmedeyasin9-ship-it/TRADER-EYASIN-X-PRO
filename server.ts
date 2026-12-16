@@ -438,9 +438,9 @@ async function createServer() {
 
       const config = getScannerConfig();
       const { markets } = await fetchMarkets();
-      const filteredMarkets = markets.filter((m) =>
-        marketFilter === 'ALL' ? true : m.marketType === marketFilter,
-      );
+      const filteredMarkets = markets
+        .filter((m) => (marketFilter === 'ALL' ? true : m.marketType === marketFilter))
+        .sort((a, b) => b.payout - a.payout);
 
       if (filteredMarkets.length === 0) {
         res.json({
@@ -480,6 +480,14 @@ async function createServer() {
 
       analyses.sort((a, b) => {
         if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+        if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
+        const aMtf =
+          (a.direction === 'CALL' && a.indicators.mtfTrend === 'BULLISH') ||
+          (a.direction === 'PUT' && a.indicators.mtfTrend === 'BEARISH');
+        const bMtf =
+          (b.direction === 'CALL' && b.indicators.mtfTrend === 'BULLISH') ||
+          (b.direction === 'PUT' && b.indicators.mtfTrend === 'BEARISH');
+        if (aMtf !== bMtf) return aMtf ? -1 : 1;
         if (b.score !== a.score) return b.score - a.score;
         if (b.directionalMargin !== a.directionalMargin) return b.directionalMargin - a.directionalMargin;
         if (b.payout !== a.payout) return b.payout - a.payout;
@@ -487,7 +495,21 @@ async function createServer() {
       });
 
       const qualifiedList = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
-      const best = qualifiedList[0] ?? null;
+      const fallbackBest =
+        qualifiedList[0] ??
+        analyses.find(
+          (a) =>
+            a.direction !== 'NEUTRAL' &&
+            a.freshness.fresh &&
+            a.completeness.valid &&
+            a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+            a.indicators.atrRatio <= 2.8 &&
+            a.directionalMargin >= 8 &&
+            a.payout >= Math.max(40, config.min_payout - 10) &&
+            a.score >= Math.max(60, config.min_score - 12),
+        ) ??
+        null;
+      const best = fallbackBest;
 
       if (!best || best.direction === 'NEUTRAL') {
         res.json({
@@ -675,7 +697,10 @@ async function createServer() {
       const { markets } = await fetchMarkets();
       const targetMarkets = symbolFilter
         ? markets.filter((m) => m.symbol === symbolFilter)
-        : markets.filter((m) => (marketFilter === 'ALL' ? true : m.marketType === marketFilter)).slice(0, 16);
+        : markets
+            .filter((m) => (marketFilter === 'ALL' ? true : m.marketType === marketFilter))
+            .sort((a, b) => b.payout - a.payout)
+            .slice(0, 24);
 
       if (targetMarkets.length === 0) {
         res.json({
@@ -714,10 +739,23 @@ async function createServer() {
 
       analyses.sort((a, b) => {
         if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+        if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
         return b.score - a.score;
       });
 
-      const best = analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ?? null;
+      const best =
+        analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ??
+        analyses.find(
+          (a) =>
+            a.direction !== 'NEUTRAL' &&
+            a.freshness.fresh &&
+            a.completeness.valid &&
+            a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+            a.directionalMargin >= 8 &&
+            a.payout >= Math.max(40, config.min_payout - 10) &&
+            a.score >= Math.max(60, config.min_score - 12),
+        ) ??
+        null;
       if (!best || best.direction === 'NEUTRAL') {
         res.json({
           ok: true,

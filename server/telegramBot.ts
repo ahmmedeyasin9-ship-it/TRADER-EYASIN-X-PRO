@@ -809,6 +809,14 @@ export async function addBotOwnerId(tgId: string): Promise<void> {
 
 function compareBestAnalysis(a: MarketAnalysisDiagnostics, b: MarketAnalysisDiagnostics): number {
   if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+  if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
+  const aMtfAligned =
+    (a.direction === 'CALL' && a.indicators.mtfTrend === 'BULLISH') ||
+    (a.direction === 'PUT' && a.indicators.mtfTrend === 'BEARISH');
+  const bMtfAligned =
+    (b.direction === 'CALL' && b.indicators.mtfTrend === 'BULLISH') ||
+    (b.direction === 'PUT' && b.indicators.mtfTrend === 'BEARISH');
+  if (aMtfAligned !== bMtfAligned) return aMtfAligned ? -1 : 1;
   if (b.score !== a.score) return b.score - a.score;
   if (b.directionalMargin !== a.directionalMargin) return b.directionalMargin - a.directionalMargin;
   if (b.payout !== a.payout) return b.payout - a.payout;
@@ -1478,13 +1486,13 @@ async function runBotScanner(
     const byType = markets.filter((m) => (marketFilter === 'ALL' ? true : m.marketType === marketFilter));
     const highPayout = byType.filter((m) => m.payout >= config.min_payout);
     const pool = (highPayout.length > 0 ? highPayout : byType).sort((a, b) => b.payout - a.payout);
-    const target = mode === 'FUTURE' ? pool.slice(0, 18) : pool;
+    const target = mode === 'FUTURE' ? pool.slice(0, 24) : pool;
     const symbols = target.map((m) => m.symbol);
 
     const frame2 =
       lang === 'bn'
-        ? `${pulseIcon} <b>${target.length}টি সেরা মার্কেট অ্যানালাইজ হচ্ছে...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · RSI · S/R · Patterns`
-        : `${pulseIcon} <b>Analyzing ${target.length} Top Markets...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · RSI · S/R · Patterns`;
+        ? `${pulseIcon} <b>${target.length}টি সেরা মার্কেট অ্যানালাইজ হচ্ছে...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · VWAP · SMC · 20-Strategy`
+        : `${pulseIcon} <b>Analyzing ${target.length} Top Markets...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · VWAP · SMC · 20-Strategy`;
 
     const higherTf = tfSec >= 900 ? 3600 : tfSec >= 300 ? 900 : 300;
     const [baseMap, htfMap, updatedStatusId] = await Promise.all([
@@ -1521,16 +1529,19 @@ async function runBotScanner(
           a.direction !== 'NEUTRAL' &&
           a.freshness.fresh &&
           a.completeness.valid &&
-          a.payout >= Math.max(70, config.min_payout - 5) &&
-          a.directionalMargin >= 10 &&
-          a.score >= Math.max(66, config.min_score - 6),
+          a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+          a.indicators.atrRatio <= 2.8 &&
+          a.payout >= Math.max(40, config.min_payout - 10) &&
+          a.directionalMargin >= 8 &&
+          a.score >= Math.max(60, config.min_score - 12),
       ) ??
       null;
     const best = highConvictionFallback;
     const againCallback = mode === 'FUTURE' ? 'TOOL:FUTURE' : overrideFilter ? `SCAN_AUTO:${overrideFilter}` : 'TOOL:AUTO';
 
     if (!best || best.direction === 'NEUTRAL') {
-      const topDiag = analyses
+      const topDiag = [...analyses]
+        .sort((a, b) => Number(b.freshness.fresh) - Number(a.freshness.fresh) || b.score - a.score)
         .slice(0, 4)
         .map((a) => `• <b>${escapeHtml(a.name)}</b> (<code>${a.payout}%</code>): Score <code>${a.score}</code> — <i>${escapeHtml(a.rejectionReasons[0] || 'Filtered')}</i>`)
         .join('\n');
@@ -2457,9 +2468,10 @@ async function sendAdminScannerConfig(chatId: number, user: UserRow, editMessage
       { text: cfg.min_score === 80 ? '✓ Score 80' : 'Score 80', callback_data: 'ADMIN:CFG_SET:min_score:80', style: cfg.min_score === 80 ? 'success' : 'primary' },
     ],
     [
-      { text: cfg.min_payout === 75 ? '✓ Payout 75%' : 'Payout 75%', callback_data: 'ADMIN:CFG_SET:min_payout:75', style: cfg.min_payout === 75 ? 'success' : 'primary' },
-      { text: cfg.min_payout === 80 ? '✓ Payout 80%' : 'Payout 80%', callback_data: 'ADMIN:CFG_SET:min_payout:80', style: cfg.min_payout === 80 ? 'success' : 'primary' },
-      { text: cfg.min_payout === 85 ? '✓ Payout 85%' : 'Payout 85%', callback_data: 'ADMIN:CFG_SET:min_payout:85', style: cfg.min_payout === 85 ? 'success' : 'primary' },
+      { text: cfg.min_payout === 50 ? '✓ 50%' : '50%', callback_data: 'ADMIN:CFG_SET:min_payout:50', style: cfg.min_payout === 50 ? 'success' : 'primary' },
+      { text: cfg.min_payout === 60 ? '✓ 60%' : '60%', callback_data: 'ADMIN:CFG_SET:min_payout:60', style: cfg.min_payout === 60 ? 'success' : 'primary' },
+      { text: cfg.min_payout === 70 ? '✓ 70%' : '70%', callback_data: 'ADMIN:CFG_SET:min_payout:70', style: cfg.min_payout === 70 ? 'success' : 'primary' },
+      { text: cfg.min_payout === 80 ? '✓ 80%' : '80%', callback_data: 'ADMIN:CFG_SET:min_payout:80', style: cfg.min_payout === 80 ? 'success' : 'primary' },
     ],
     [
       { text: cfg.allow_mtg1 ? '✓ MTG 1: ON' : 'MTG 1: ON', callback_data: 'ADMIN:CFG_SET:allow_mtg1:1', style: cfg.allow_mtg1 ? 'success' : 'primary' },
@@ -2711,7 +2723,7 @@ export async function triggerImmediateChannelSignal(
                 a.direction !== 'NEUTRAL' &&
                 a.freshness.fresh &&
                 a.completeness.valid &&
-                a.payout >= Math.max(60, config.min_payout - 10) &&
+                a.payout >= Math.max(50, config.min_payout - 10) &&
                 a.score >= sessionFallbackMinScore,
             )
           : [];
@@ -2861,7 +2873,7 @@ export async function startChannelSession(
     `${shieldIcon} <b>Risk Rule:</b> <code>${mtgLabel}</code>`,
     `${clockIcon} <b>Started At:</b> <code>${bdTime}</code>`,
     '',
-    `<blockquote>⚡ <b>15-Strategy Continuous Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
+    `<blockquote>⚡ <b>20-Strategy Continuous Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
     '👨🏻‍💻 <b>Admin:</b> @tradereyasin7',
   ].join('\n');
 
@@ -3022,8 +3034,8 @@ async function runChannelAutoSignalTick(): Promise<void> {
           a.freshness.fresh &&
           a.completeness.valid &&
           a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
-          a.directionalMargin >= 8 &&
-          a.payout >= Math.max(70, config.min_payout - 8) &&
+          a.directionalMargin >= 10 &&
+          a.payout >= Math.max(50, config.min_payout - 10) &&
           a.score >= Math.max(64, config.min_score - 8),
       );
       const candidates = strictQualified.length > 0 ? strictQualified : continuousFallback;

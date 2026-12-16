@@ -148,7 +148,7 @@ export function ScannerView({
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 mt-1">
               Simultaneous OTC and Real Market evaluation · Min Score {config?.scannerConfig.minScore ?? 72} · Min Payout{' '}
-              {config?.scannerConfig.minPayout ?? 80}%
+              {config?.scannerConfig.minPayout ?? 60}%
             </p>
           </div>
 

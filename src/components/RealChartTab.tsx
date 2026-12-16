@@ -567,7 +567,7 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
                 {activeSignal.strategyMatrix && activeSignal.strategyMatrix.length > 0 && (
                   <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
                     <div className="text-[11px] font-semibold text-slate-300">
-                      A-to-Z 15-Strategy Confluence Matrix
+                      A-to-Z 20-Strategy Confluence Matrix
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                       {activeSignal.strategyMatrix.map((st) => (

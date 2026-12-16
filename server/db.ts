@@ -331,7 +331,19 @@ if (!existingConfig) {
     INSERT INTO scanner_config (
       id, min_score, sure_shot_min_score, min_payout, min_candles,
       max_staleness_multiplier, allow_mtg1, payment_gateway_mode, updated_at
-    ) VALUES (1, 72, 85, 80, 50, 2.5, 1, 'MANUAL_ADMIN', ?)
+    ) VALUES (1, 72, 85, 60, 50, 2.5, 1, 'MANUAL_ADMIN', ?)
+  `).run(Date.now());
+}
+
+const payoutBelow80Migrated = db
+  .prepare("SELECT value FROM bot_settings WHERE key = 'scanner_payout_60_v1'")
+  .get() as { value: string } | undefined;
+if (!payoutBelow80Migrated) {
+  db.prepare('UPDATE scanner_config SET min_payout = 60 WHERE id = 1 AND min_payout > 60').run();
+  db.prepare(`
+    INSERT INTO bot_settings (key, value, updated_at)
+    VALUES ('scanner_payout_60_v1', '1', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(Date.now());
 }
 
@@ -423,7 +435,7 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
   const next = {
     min_score: typeof patch.min_score === 'number' ? Math.max(50, Math.min(98, Math.round(patch.min_score))) : current.min_score,
     sure_shot_min_score: typeof patch.sure_shot_min_score === 'number' ? Math.max(70, Math.min(99, Math.round(patch.sure_shot_min_score))) : current.sure_shot_min_score,
-    min_payout: typeof patch.min_payout === 'number' ? Math.max(50, Math.min(99, Math.round(patch.min_payout))) : current.min_payout,
+    min_payout: typeof patch.min_payout === 'number' ? Math.max(40, Math.min(99, Math.round(patch.min_payout))) : current.min_payout,
     min_candles: typeof patch.min_candles === 'number' ? Math.max(20, Math.min(300, Math.round(patch.min_candles))) : current.min_candles,
     max_staleness_multiplier: typeof patch.max_staleness_multiplier === 'number' ? Math.max(1.2, Math.min(10, patch.max_staleness_multiplier)) : current.max_staleness_multiplier,
     allow_mtg1: typeof patch.allow_mtg1 === 'number' ? (patch.allow_mtg1 ? 1 : 0) : current.allow_mtg1,
