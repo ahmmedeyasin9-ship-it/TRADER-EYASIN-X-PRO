@@ -69,7 +69,7 @@ export function MembershipView({ user, payments, t, onPaymentSubmitted }: Props)
           </div>
         </div>
         <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3 text-xs text-slate-300 font-mono tabular-nums">
-          FREE PLAN: 5 Live Signals / day · 2 Future Signals / day (Resets daily at 00:00 UTC)
+          FREE PLAN: 5 Live Signals / day · 2 Future Signals / day (Resets daily at 00:00 UTC+6)
         </div>
         <p className="text-xs text-slate-500">
           Unlimited means no artificial per-user signal quota during an active subscription, subject to reasonable API

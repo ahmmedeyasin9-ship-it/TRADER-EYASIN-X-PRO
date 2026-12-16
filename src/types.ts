@@ -22,6 +22,7 @@ export interface UserProfile {
   membership_status: MembershipStatus;
   membership_expires_at: number | null;
   suspended_reason: string | null;
+  isAdmin?: boolean;
 }
 
 export interface DailySignalQuota {

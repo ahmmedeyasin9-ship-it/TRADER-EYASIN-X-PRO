@@ -208,6 +208,9 @@ export const api = {
       'none',
     ),
 
+  adminTelegramSession: () =>
+    requestJson<{ ok: true; token: string }>('/api/admin/telegram-session', { method: 'POST' }),
+
   adminSearchUsers: (q: string, status: string) =>
     requestJson<{ ok: true; users: AdminUserItem[] }>(
       `/api/admin/users?q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}`,

@@ -7,8 +7,8 @@ import {
   RefreshCw,
   Send,
   Shield,
+  ShieldCheck,
   Trash2,
-  UserCheck,
   X,
 } from 'lucide-react';
 import { api } from '../api';
@@ -25,7 +25,6 @@ interface Props {
   onChangeLang: (lang: AppLang) => void;
   onOpenPlans: () => void;
   onOpenAdmin: () => void;
-  onSwitchAccount: () => void;
   onSignalsUpdated: (signals: SignalRecord[], stats: UserStats) => void;
 }
 
@@ -40,7 +39,6 @@ export function ProfileTab({
   onChangeLang,
   onOpenPlans,
   onOpenAdmin,
-  onSwitchAccount,
   onSignalsUpdated,
 }: Props) {
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('ALL');
@@ -122,8 +120,62 @@ export function ProfileTab({
     },
   ];
 
+  const displayName =
+    [user.first_name, user.last_name].filter(Boolean).join(' ') ||
+    (user.username ? `@${user.username}` : `Trader ${user.telegram_id}`);
+  const initials = displayName.replace(/^@/, '').slice(0, 2).toUpperCase();
+  const planLabel = isPaid
+    ? `${user.membership_plan} PRO`
+    : user.membership_status === 'SUSPENDED'
+      ? 'SUSPENDED'
+      : 'FREE PLAN';
+
   return (
     <div className="max-w-xl mx-auto space-y-4">
+      {/* Telegram Identity, Avatar Logo, Name & Verified Access Card */}
+      <section className="rounded-2xl border border-slate-800 bg-[#0E1627] p-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-14 h-14 rounded-2xl border border-blue-500/35 bg-[#070D19] overflow-hidden flex items-center justify-center shrink-0">
+            {user.photo_url ? (
+              <img
+                src={user.photo_url}
+                alt={displayName}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <span className="font-display text-base font-bold text-blue-300">{initials}</span>
+            )}
+          </div>
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-sm font-bold text-slate-50 truncate">{displayName}</div>
+            <div className="text-[11px] font-mono text-slate-400 truncate">
+              {user.username ? `@${user.username}` : 'Telegram User'} · ID {user.telegram_id}
+            </div>
+            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {user.membership_status === 'SUSPENDED'
+                  ? 'Access Restricted'
+                  : `Access Verified · ${planLabel}`}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenPlans}
+          className={`min-h-[36px] px-3 rounded-xl text-[11px] font-bold shrink-0 ${
+            isPaid
+              ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-300'
+              : 'bg-amber-500/15 border border-amber-500/40 text-amber-300'
+          }`}
+        >
+          {isPaid ? 'PRO' : 'FREE'}
+        </button>
+      </section>
+
       {/* Top Win Rate Ring + 6 Stat Boxes (00:23) */}
       <section className="rounded-2xl border border-slate-800 bg-[#0E1627] p-4 grid grid-cols-3 gap-2.5 items-center">
         {/* Radial Win Rate Ring */}
@@ -271,22 +323,16 @@ export function ProfileTab({
               বাংলা
             </button>
           </div>
-          <button
-            type="button"
-            onClick={onSwitchAccount}
-            className="min-h-[34px] px-2.5 rounded-lg bg-[#070D19] border border-slate-800 text-slate-300 text-[11px] inline-flex items-center gap-1"
-          >
-            <UserCheck className="w-3 h-3" />
-            <span>Switch ID</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenAdmin}
-            className="min-h-[34px] px-2.5 rounded-lg bg-[#070D19] border border-slate-800 text-slate-300 hover:border-blue-500/50 text-[11px] inline-flex items-center gap-1"
-          >
-            <Shield className="w-3 h-3 text-blue-400" />
-            <span>Admin</span>
-          </button>
+          {user.isAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              className="min-h-[34px] px-3 rounded-lg bg-blue-600/15 border border-blue-500/40 text-blue-300 hover:bg-blue-600/25 text-[11px] font-semibold inline-flex items-center gap-1"
+            >
+              <Shield className="w-3.5 h-3.5 text-blue-400" />
+              <span>Admin Panel</span>
+            </button>
+          )}
         </div>
       </section>
 

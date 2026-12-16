@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import { Resvg } from '@resvg/resvg-js';
 import type { NxeCandle } from './nxeClient.ts';
 
+const BD_UTC_OFFSET_MS = 6 * 60 * 60 * 1000;
+
 function escapeXml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
@@ -84,7 +86,7 @@ export function generateMarketScreenshotSvg(params: {
   candles.forEach((c, idx) => {
     if (idx % labelInterval === 0 || idx === candles.length - 1) {
       const cx = padLeft + idx * stepX + stepX / 2;
-      const tStr = new Date(c.time * 1000).toISOString().slice(11, 16);
+      const tStr = new Date(c.time * 1000 + BD_UTC_OFFSET_MS).toISOString().slice(11, 16);
       gridLines.push(
         `<line x1="${cx.toFixed(1)}" y1="${padTop}" x2="${cx.toFixed(1)}" y2="${height - padBottom}" stroke="#111C30" stroke-width="1"/>`,
       );
@@ -145,7 +147,7 @@ export function generateMarketScreenshotSvg(params: {
   const entryY = yOf(params.price);
   const dirColor = params.direction === 'CALL' ? '#10B981' : '#F43F5E';
   const dirBg = params.direction === 'CALL' ? '#064E3B' : '#881337';
-  const timeStr = new Date(params.timestampSec * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const timeStr = new Date(params.timestampSec * 1000 + BD_UTC_OFFSET_MS).toISOString().replace('T', ' ').slice(0, 19) + ' UTC+6';
   const watermarkY = padTop + chartH / 2 + 8;
   const watermarkX = padLeft + chartW / 2;
 
@@ -294,7 +296,7 @@ export function generateTradeResultScreenshotSvg(params: {
   candles.forEach((c, idx) => {
     if (idx % labelInterval === 0 || idx === candles.length - 1) {
       const cx = padLeft + idx * stepX + stepX / 2;
-      const tStr = new Date(c.time * 1000).toISOString().slice(11, 16);
+      const tStr = new Date(c.time * 1000 + BD_UTC_OFFSET_MS).toISOString().slice(11, 16);
       gridLines.push(
         `<line x1="${cx.toFixed(1)}" y1="${padTop}" x2="${cx.toFixed(1)}" y2="${height - padBottom}" stroke="#111C30" stroke-width="1"/>`,
       );

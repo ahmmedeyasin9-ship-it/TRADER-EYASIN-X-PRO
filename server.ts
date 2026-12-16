@@ -71,6 +71,7 @@ import {
   getTelegramWebhookSecret,
   handleTelegramUpdate,
   initTelegramBot,
+  isBotOwner,
   setBotOwnerId,
   triggerImmediateChannelSignal,
 } from './server/telegramBot.ts';
@@ -235,7 +236,7 @@ async function createServer() {
       res.json({
         ok: true,
         token,
-        user,
+        user: { ...user, isAdmin: isBotOwner(user.telegram_id) },
         stats,
         payments,
         quota,
@@ -259,7 +260,14 @@ async function createServer() {
       const payments = getUserPayments(userId);
       const signals = getUserSignals(userId, 50);
       const quota = getUserDailyQuota(user);
-      res.json({ ok: true, user, stats, payments, signals, quota });
+      res.json({
+        ok: true,
+        user: { ...user, isAdmin: isBotOwner(user.telegram_id) },
+        stats,
+        payments,
+        signals,
+        quota,
+      });
     } catch (err) {
       handleApiError(res, err);
     }
@@ -1246,6 +1254,16 @@ async function createServer() {
     const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
     if (!passcode || !verifyAdminPasscode(passcode)) {
       res.status(401).json({ ok: false, error: 'Invalid admin passcode.' });
+      return;
+    }
+    const token = signSessionToken('admin', 'admin', 12 * 60 * 60 * 1000);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/admin/telegram-session', requireUserAuth, (req, res) => {
+    const userId = (req as express.Request & { authUserId: string }).authUserId;
+    if (!isBotOwner(userId)) {
+      res.status(403).json({ ok: false, error: 'Admin access restricted to bot owner.' });
       return;
     }
     const token = signSessionToken('admin', 'admin', 12 * 60 * 60 * 1000);

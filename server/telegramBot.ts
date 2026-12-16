@@ -7,11 +7,13 @@ import {
   adminRejectPayment,
   adminSearchUsers,
   adminSuspendMembership,
+  BD_UTC_OFFSET_MS,
   BOT_EMOJI_SLOTS,
   createPaymentRequest,
   deleteBotCustomEmoji,
   deleteSignalChannel,
   FREE_DAILY_LIMITS,
+  getBdStartOfDayMs,
   getBotCustomEmojis,
   getBotSetting,
   getChannelSessionStats,
@@ -77,6 +79,14 @@ interface TgInlineBtn {
   web_app?: { url: string };
   style?: TgButtonStyle;
   icon_custom_emoji_id?: string;
+}
+
+function formatBdHHMM(epochSec: number): string {
+  return new Date(epochSec * 1000 + BD_UTC_OFFSET_MS).toISOString().slice(11, 16) + ' UTC+6';
+}
+
+function formatBdDateTime(epochMs: number): string {
+  return new Date(epochMs + BD_UTC_OFFSET_MS).toISOString().slice(0, 16).replace('T', ' ') + ' UTC+6';
 }
 
 function getPlatformPublicOrigin(): string | null {
@@ -348,12 +358,27 @@ async function callTelegramApiRaw<T>(
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
-    const json = (await res.json()) as {
+    const rawText = await res.text();
+    let json: {
       ok: boolean;
       result?: T;
       error_code?: number;
       description?: string;
     };
+    try {
+      json = JSON.parse(rawText) as {
+        ok: boolean;
+        result?: T;
+        error_code?: number;
+        description?: string;
+      };
+    } catch {
+      const desc = `HTTP ${res.status} non-JSON response`;
+      if (method === 'getUpdates') {
+        return { ok: false, result: null, description: 'POLL_TRANSIENT_RETRY' };
+      }
+      return { ok: false, result: null, errorCode: res.status, description: desc };
+    }
     if (!json.ok) {
       if (json.error_code === 409) {
         throw new Error('TELEGRAM_CONFLICT_409');
@@ -379,11 +404,8 @@ async function callTelegramApiRaw<T>(
       throw err;
     }
     const msg = err instanceof Error ? err.message : 'Network error';
-    const isAbort =
-      err instanceof Error &&
-      (err.name === 'AbortError' || msg.toLowerCase().includes('aborted'));
-    if (method === 'getUpdates' && isAbort) {
-      return { ok: false, result: null, description: 'POLL_ABORT_RETRY' };
+    if (method === 'getUpdates') {
+      return { ok: false, result: null, description: 'POLL_TRANSIENT_RETRY' };
     }
     if (method !== 'setMessageReaction') {
       console.error(`[TelegramBot API] ${method} exception: ${msg}`);
@@ -1253,7 +1275,7 @@ function buildSignalCaption(params: {
       ? `${ce('call', '🟢', map)} CALL ▲`
       : `${ce('put', '🔴', map)} PUT ▼`;
 
-  const entryHHMM = new Date(entryTimeSec * 1000).toISOString().slice(11, 16) + ' UTC';
+  const entryHHMM = formatBdHHMM(entryTimeSec);
   const tfText =
     mode === 'FUTURE' && higherTfLabel
       ? `${best.timeframeLabel.toUpperCase()} + ${higherTfLabel.toUpperCase()} HTF`
@@ -1480,7 +1502,20 @@ async function runBotScanner(
     }
 
     analyses.sort(compareBestAnalysis);
-    const best = analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ?? null;
+    const strictBest = analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ?? null;
+    const highConvictionFallback =
+      strictBest ??
+      analyses.find(
+        (a) =>
+          a.direction !== 'NEUTRAL' &&
+          a.freshness.fresh &&
+          a.completeness.valid &&
+          a.payout >= Math.max(70, config.min_payout - 5) &&
+          a.directionalMargin >= 10 &&
+          a.score >= Math.max(66, config.min_score - 6),
+      ) ??
+      null;
+    const best = highConvictionFallback;
     const againCallback = mode === 'FUTURE' ? 'TOOL:FUTURE' : overrideFilter ? `SCAN_AUTO:${overrideFilter}` : 'TOOL:AUTO';
 
     if (!best || best.direction === 'NEUTRAL') {
@@ -1693,7 +1728,7 @@ async function sendTradeResultCard(
   replyToMessageId?: number,
 ): Promise<void> {
   const map = getEmojiMap();
-  const entryHHMM = new Date(sig.entry_candle_time * 1000).toISOString().slice(11, 16) + ' UTC';
+  const entryHHMM = formatBdHHMM(sig.entry_candle_time);
   const dirIcon =
     sig.direction === 'CALL'
       ? `${ce('call', '🟢', map)} CALL`
@@ -1822,7 +1857,7 @@ async function handleCheckSingleSignal(chatId: number, user: UserRow, signalId: 
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const entryHHMM = new Date(sig.entry_candle_time * 1000).toISOString().slice(11, 16) + ' UTC';
+  const entryHHMM = formatBdHHMM(sig.entry_candle_time);
   const secsLeft = Math.max(0, sig.expiry_candle_time + sig.timeframe_sec - nowSec);
   const waitText =
     lang === 'bn'
@@ -2117,7 +2152,7 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
     const stats = getUserStats(tgId);
     const recent = getUserSignals(tgId, 4);
     const expiry = freshUser.membership_expires_at
-      ? new Date(freshUser.membership_expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+      ? formatBdDateTime(freshUser.membership_expires_at)
       : 'None';
 
     const displayUser = freshUser.username ? `@${freshUser.username}` : freshUser.first_name || tgId;
@@ -2355,7 +2390,7 @@ async function sendAdminUserDetail(
   const quota = getUserDailyQuota(target);
   const uname = target.username ? `@${target.username}` : target.first_name || target.telegram_id;
   const expiry = target.membership_expires_at
-    ? new Date(target.membership_expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+    ? formatBdDateTime(target.membership_expires_at)
     : 'None';
 
   const lines = [
@@ -2483,7 +2518,7 @@ function buildChannelSignalCaption(
       ? `${ce('call', '🟢', map)} CALL ▲`
       : `${ce('put', '🔴', map)} PUT ▼`;
 
-  const entryHHMM = new Date(entryTimeSec * 1000).toISOString().slice(11, 16) + ' UTC';
+  const entryHHMM = formatBdHHMM(entryTimeSec);
   const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
   const analysisNote = `${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)} · MTF ${best.indicators.mtfTrend} · ${best.indicators.srContext}${fibNote}`;
   const mtgLabel = ch.allow_mtg ? '1-Step MTG' : 'Direct Only';
@@ -2758,7 +2793,7 @@ export async function startChannelSession(
   const brandIcon = ce('brand', '🚀', map);
   const clockIcon = ce('clock', '🕒', map);
   const shieldIcon = ce('shield', '🛡', map);
-  const bdTime = new Date(nowMs + 6 * 3600_000).toISOString().slice(11, 16) + ' BD';
+  const bdTime = formatBdHHMM(Math.floor(nowMs / 1000));
   const tfLabel = formatTimeframeLabel(updated.tf_sec).toUpperCase();
   const mtgLabel = updated.allow_mtg ? '1-Step MTG Allowed' : 'Direct Entry Only';
   const gapLabel = updated.interval_min <= 0 ? 'After Each Result (1-by-1)' : `Every ${updated.interval_min}m (Continuous)`;
@@ -2813,11 +2848,7 @@ export async function closeChannelSession(
 
   const numericChatId = Number(ch.chat_id);
   const nowMs = Date.now();
-  const startOfDayMs = Date.UTC(
-    new Date(nowMs).getUTCFullYear(),
-    new Date(nowMs).getUTCMonth(),
-    new Date(nowMs).getUTCDate(),
-  );
+  const startOfDayMs = getBdStartOfDayMs(nowMs);
   const sinceMs = ch.session_started_at && ch.session_started_at > 0 ? ch.session_started_at : startOfDayMs;
   const stats = getChannelSessionStats(ch.chat_id, sinceMs);
 
@@ -2831,7 +2862,7 @@ export async function closeChannelSession(
   const brandIcon = ce('brand', '🏁', map);
   const resIcon = ce('results', '📈', map);
   const crownIcon = ce('crown', '🏆', map);
-  const bdTime = new Date(nowMs + 6 * 3600_000).toISOString().slice(11, 16) + ' BD';
+  const bdTime = formatBdHHMM(Math.floor(nowMs / 1000));
   const totalWins = stats.directWins + stats.mtgWins;
   const wrText = stats.winRatePct !== null ? `${stats.winRatePct}%` : 'N/A';
 
@@ -2932,8 +2963,10 @@ async function runChannelAutoSignalTick(): Promise<void> {
           a.direction !== 'NEUTRAL' &&
           a.freshness.fresh &&
           a.completeness.valid &&
-          a.payout >= Math.max(60, config.min_payout - 10) &&
-          a.score >= Math.max(58, config.min_score - 14),
+          a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+          a.directionalMargin >= 8 &&
+          a.payout >= Math.max(70, config.min_payout - 8) &&
+          a.score >= Math.max(64, config.min_score - 8),
       );
       const candidates = strictQualified.length > 0 ? strictQualified : continuousFallback;
       if (candidates.length === 0) continue;
@@ -3192,7 +3225,7 @@ async function sendAdminChannelDetail(
       ? '🟢 LIVE 24/7 (Runs Until Close)'
       : '⏸ Off / Paused';
   const lastAt = ch.last_signal_at
-    ? new Date(ch.last_signal_at).toISOString().slice(11, 16) + ' UTC'
+    ? formatBdHHMM(Math.floor(ch.last_signal_at / 1000))
     : 'Never';
   const gapText = formatChannelIntervalLabel(ch.interval_min);
 
@@ -4113,6 +4146,8 @@ async function pollLoop() {
     // ignore
   }
 
+  let consecutivePollFailures = 0;
+
   while (pollingActive) {
     try {
       const res = await callTelegramApiRaw<Array<TelegramUpdate & { update_id: number }>>('getUpdates', {
@@ -4122,8 +4157,12 @@ async function pollLoop() {
       }, 35000);
 
       if (!res.ok) {
-        if (res.description === 'POLL_ABORT_RETRY') {
-          await sleepMs(500);
+        consecutivePollFailures += 1;
+        if (res.description === 'POLL_TRANSIENT_RETRY' || res.description === 'POLL_ABORT_RETRY') {
+          if (consecutivePollFailures >= 5) {
+            botState.lastError = 'Temporary Telegram network retry in progress';
+          }
+          await sleepMs(Math.min(5000, 600 * consecutivePollFailures));
           continue;
         }
         botState.lastError = res.description || 'getUpdates failed';
@@ -4131,6 +4170,7 @@ async function pollLoop() {
         continue;
       }
 
+      consecutivePollFailures = 0;
       botState.lastPollOkAt = Date.now();
       botState.lastError = null;
 

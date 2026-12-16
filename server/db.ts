@@ -367,9 +367,15 @@ export interface DailySignalQuota {
   resetsAtUtc: number;
 }
 
+export const BD_UTC_OFFSET_MS = 6 * 60 * 60 * 1000;
+
+export function getBdStartOfDayMs(nowMs: number = Date.now()): number {
+  const bdNow = new Date(nowMs + BD_UTC_OFFSET_MS);
+  return Date.UTC(bdNow.getUTCFullYear(), bdNow.getUTCMonth(), bdNow.getUTCDate()) - BD_UTC_OFFSET_MS;
+}
+
 export function getUserDailyQuota(user: UserRow): DailySignalQuota {
-  const now = new Date();
-  const dayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const dayStartMs = getBdStartOfDayMs();
   const resetsAtUtc = dayStartMs + 24 * 60 * 60 * 1000;
   const isSuspended = user.membership_status === 'SUSPENDED';
   const isPaid =
@@ -547,8 +553,7 @@ export function updateUserPreferences(
 }
 
 export function getUserTodayOutcomeSummary(telegramId: string): { wins: number; losses: number; draws: number } {
-  const now = new Date();
-  const dayStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const dayStartMs = getBdStartOfDayMs();
   const rows = db
     .prepare('SELECT status FROM signals WHERE telegram_id = ? AND created_at >= ?')
     .all(telegramId, dayStartMs) as Array<{ status: SignalStatus }>;

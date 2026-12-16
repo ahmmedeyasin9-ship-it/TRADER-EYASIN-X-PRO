@@ -1,4 +1,4 @@
-import { Calendar, Globe, LogOut, Shield, User as UserIcon } from 'lucide-react';
+import { Calendar, Globe, Shield, User as UserIcon } from 'lucide-react';
 import type { AppLang, TranslationDict } from '../i18n';
 import type { DailySignalQuota, SignalRecord, UserProfile, UserStats } from '../types';
 
@@ -10,7 +10,6 @@ interface Props {
   lang: AppLang;
   t: TranslationDict;
   onChangeLang: (lang: AppLang) => void;
-  onSwitchAccount: () => void;
   onGoToMembership: () => void;
   onGoToSignals: () => void;
 }
@@ -23,7 +22,6 @@ export function ProfileView({
   lang,
   t,
   onChangeLang,
-  onSwitchAccount,
   onGoToMembership,
   onGoToSignals,
 }: Props) {
@@ -105,14 +103,6 @@ export function ProfileView({
               className="min-h-[44px] px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0"
             >
               {t.managePlan}
-            </button>
-            <button
-              type="button"
-              onClick={onSwitchAccount}
-              className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-800 bg-[#05080F] hover:bg-slate-900 text-slate-300 text-xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>{t.switchTgId}</span>
             </button>
           </div>
         </div>

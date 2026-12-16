@@ -2,12 +2,15 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   BarChart2,
   Camera,
+  Crown,
   Newspaper,
+  Shield,
+  ShieldAlert,
   TrendingUp,
   User,
   X,
 } from 'lucide-react';
-import { api, getTelegramWebApp, setUserToken } from './api';
+import { api, getAdminToken, getTelegramWebApp, setAdminToken, setUserToken } from './api';
 import { AdminView } from './components/AdminView';
 import { AiScanTab } from './components/AiScanTab';
 import { FutureTab } from './components/FutureTab';
@@ -71,14 +74,9 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
 
-  // Modals for Plans, Admin Console, and Preview ID Switcher
+  // Modals for Plans and Owner-Only Admin Console
   const [plansModalOpen, setPlansModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
-  const [switchModalOpen, setSwitchModalOpen] = useState(false);
-  const [tgIdInput, setTgIdInput] = useState('');
-  const [tgUsernameInput, setTgUsernameInput] = useState('');
-  const [switching, setSwitching] = useState(false);
-  const [switchError, setSwitchError] = useState<string | null>(null);
 
   const t = TRANSLATIONS[lang];
 
@@ -163,43 +161,30 @@ export default function App() {
     };
   }, []);
 
-  const handleSwitchAccountSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSwitching(true);
-    setSwitchError(null);
-    try {
-      const cleanId = tgIdInput.trim();
-      const res = await api.authTelegram({
-        telegram_id: cleanId,
-        username: tgUsernameInput.trim() || undefined,
-      });
-      safeStorageSet('preview_tg_id', res.user.telegram_id);
-      setUserToken(res.token);
-      setUser(res.user);
-      setStats(res.stats);
-      setPayments(res.payments);
-      if (res.quota) setQuota(res.quota);
-      const sigRes = await api.getSignals();
-      setSignals(sigRes.signals);
-      setStats(sigRes.stats);
-      setSwitchModalOpen(false);
-      setTgIdInput('');
-      setTgUsernameInput('');
-    } catch (err) {
-      setSwitchError(err instanceof Error ? err.message : 'Failed to switch Telegram ID.');
-    } finally {
-      setSwitching(false);
+  const handleOpenAdmin = async () => {
+    if (!user?.isAdmin) return;
+    if (!getAdminToken()) {
+      try {
+        const res = await api.adminTelegramSession();
+        setAdminToken(res.token);
+      } catch {
+        // AdminView fallback login stays available if needed
+      }
     }
+    setAdminModalOpen(true);
   };
 
   if (booting) {
     return (
       <div className="min-h-screen bg-[#070C17] flex items-center justify-center p-6">
-        <div className="text-center space-y-2">
+        <div className="text-center space-y-2.5">
           <div className="font-display text-lg font-bold tracking-wider text-blue-400">
             TRADER EYASIN X PRO
           </div>
-          <div className="text-xs text-slate-400">Loading chart...</div>
+          <div className="text-xs text-slate-300">Checking Telegram Plan &amp; Access...</div>
+          <div className="w-32 h-1 mx-auto rounded-full bg-slate-800 overflow-hidden">
+            <div className="h-full w-1/2 bg-blue-500 animate-pulse rounded-full" />
+          </div>
         </div>
       </div>
     );
@@ -223,6 +208,37 @@ export default function App() {
     );
   }
 
+  if (user.membership_status === 'SUSPENDED' && !user.isAdmin) {
+    return (
+      <div className="min-h-screen bg-[#070C17] flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-2xl border border-rose-500/35 bg-[#0E1627] p-6 text-center space-y-3">
+          <ShieldAlert className="w-10 h-10 text-rose-400 mx-auto" />
+          <div className="font-display text-lg font-bold text-slate-100">Access Restricted</div>
+          <p className="text-xs text-rose-300 leading-relaxed">
+            {user.suspended_reason || 'Your membership access is currently suspended. Please contact @tradereyasin7.'}
+          </p>
+          <a
+            href="https://t.me/tradereyasin7"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center justify-center min-h-[42px] px-5 rounded-xl bg-blue-600 text-white text-xs font-semibold"
+          >
+            Contact @tradereyasin7
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  const displayName =
+    [user.first_name, user.last_name].filter(Boolean).join(' ') ||
+    (user.username ? `@${user.username}` : `ID ${user.telegram_id}`);
+  const initials = displayName.replace(/^@/, '').slice(0, 2).toUpperCase();
+  const isPaid = Boolean(quota?.isPaid);
+  const planBadgeText = isPaid
+    ? `${user.membership_plan} PRO`
+    : `FREE · ${quota?.liveRemaining ?? 5}/${quota?.liveLimit ?? 5}`;
+
   const navItems: Array<{ id: MiniAppTab; label: string; icon: typeof TrendingUp }> = [
     { id: 'CHART', label: 'Real Chart', icon: TrendingUp },
     { id: 'AISCAN', label: 'AI Scan', icon: Camera },
@@ -233,18 +249,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#070C17] flex flex-col">
-      {/* Desktop Header Bar (hidden in compact mobile Telegram WebView) */}
-      <header className="hidden lg:block sticky top-0 z-40 border-b border-slate-800/80 bg-[#070C17]/95 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-6 h-14 flex items-center justify-between gap-8">
+      {/* Top Identity, Telegram Avatar, Name & Plan Access Bar (Mobile + Desktop) */}
+      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#070C17]/95 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 h-14 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => setActiveTab('CHART')}
-            className="font-display text-base font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0"
+            className="font-display text-sm sm:text-base font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0"
           >
             TRADER EYASIN X PRO
           </button>
 
-          <nav className="flex items-center gap-6 text-sm font-medium text-slate-400">
+          <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-400">
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
@@ -264,13 +280,51 @@ export default function App() {
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('PROFILE')}
-            className="min-h-[38px] px-3.5 rounded-xl bg-[#0E1627] border border-slate-800 hover:border-blue-500/40 text-xs font-mono text-slate-200 whitespace-nowrap shrink-0"
-          >
-            {user.username ? `@${user.username}` : `ID ${user.telegram_id}`}
-          </button>
+          <div className="flex items-center gap-2 min-w-0">
+            {user.isAdmin && (
+              <button
+                type="button"
+                onClick={() => void handleOpenAdmin()}
+                className="min-h-[34px] px-2.5 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+                title="Admin Console"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Admin</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('PROFILE')}
+              className="min-h-[38px] pl-1.5 pr-2.5 py-1 rounded-xl bg-[#0E1627] border border-slate-800 hover:border-blue-500/40 flex items-center gap-2 min-w-0"
+            >
+              <div className="w-7 h-7 rounded-lg border border-blue-500/35 bg-[#070C17] overflow-hidden flex items-center justify-center shrink-0">
+                {user.photo_url ? (
+                  <img
+                    src={user.photo_url}
+                    alt={displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span className="text-[10px] font-display font-bold text-blue-300">{initials}</span>
+                )}
+              </div>
+              <div className="text-left min-w-0">
+                <div className="text-[11px] font-semibold text-slate-100 truncate max-w-[96px] sm:max-w-[140px]">
+                  {displayName}
+                </div>
+                <div
+                  className={`text-[9px] font-mono font-bold inline-flex items-center gap-0.5 ${
+                    isPaid ? 'text-emerald-400' : 'text-amber-300'
+                  }`}
+                >
+                  {isPaid && <Crown className="w-2.5 h-2.5" />}
+                  <span>{planBadgeText}</span>
+                </div>
+              </div>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -311,8 +365,7 @@ export default function App() {
             lang={lang}
             onChangeLang={handleChangeLang}
             onOpenPlans={() => setPlansModalOpen(true)}
-            onOpenAdmin={() => setAdminModalOpen(true)}
-            onSwitchAccount={() => setSwitchModalOpen(true)}
+            onOpenAdmin={() => void handleOpenAdmin()}
             onSignalsUpdated={(nextSignals, nextStats) => {
               setSignals(nextSignals);
               setStats(nextStats);
@@ -374,8 +427,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Owner Admin Console Modal */}
-      {adminModalOpen && (
+      {/* Owner-Only Admin Console Modal */}
+      {adminModalOpen && user.isAdmin && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full max-w-4xl rounded-t-3xl sm:rounded-2xl border border-slate-800 bg-[#070C17] p-4 sm:p-6 max-h-[90vh] overflow-y-auto space-y-4">
             <div className="flex items-center justify-between sticky top-0 bg-[#070C17] py-1 z-10">
@@ -390,51 +443,6 @@ export default function App() {
               </button>
             </div>
             <AdminView t={t} onMembershipChanged={() => void refreshProfile()} />
-          </div>
-        </div>
-      )}
-
-      {/* Switch Telegram ID Modal */}
-      {switchModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-slate-800 bg-[#0E1627] p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-50">{t.switchTgId}</h3>
-              <button
-                type="button"
-                onClick={() => setSwitchModalOpen(false)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <form onSubmit={(e) => void handleSwitchAccountSubmit(e)} className="space-y-3">
-              <input
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]{4,18}"
-                value={tgIdInput}
-                onChange={(e) => setTgIdInput(e.target.value)}
-                placeholder="Numeric Telegram User ID"
-                required
-                className="w-full min-h-[44px] px-3 rounded-lg bg-[#070D19] border border-slate-800 text-sm font-mono text-slate-100"
-              />
-              <input
-                type="text"
-                value={tgUsernameInput}
-                onChange={(e) => setTgUsernameInput(e.target.value)}
-                placeholder="Username (optional)"
-                className="w-full min-h-[44px] px-3 rounded-lg bg-[#070D19] border border-slate-800 text-sm text-slate-100"
-              />
-              {switchError && <div className="text-xs text-rose-400">{switchError}</div>}
-              <button
-                type="submit"
-                disabled={switching}
-                className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 text-white font-semibold text-sm"
-              >
-                {switching ? 'Switching...' : 'Load Profile'}
-              </button>
-            </form>
           </div>
         </div>
       )}

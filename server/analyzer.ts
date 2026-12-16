@@ -947,12 +947,62 @@ export function analyzeMarketCandles(params: {
   const payoutPenalty = market.payout < config.min_payout ? Math.min(20, (config.min_payout - market.payout) * 1.5) : 0;
   const qualityPenalty = (!fresh ? 25 : 0) + (!completenessValid ? 25 : 0) + (fundamental.highImpactWindow ? 18 : 0);
 
-  const bullScore = Math.max(0, Math.min(100, Math.round(bullRaw - payoutPenalty - qualityPenalty)));
-  const bearScore = Math.max(0, Math.min(100, Math.round(bearRaw - payoutPenalty - qualityPenalty)));
+  // 10. Anti-Exhaustion, Counter-Wick Trap, Chop & Counter-HTF Accuracy Filters
+  const c0 = candles[candles.length - 1];
+  const c1 = candles[candles.length - 2];
+  let bullTrapPenalty = 0;
+  let bearTrapPenalty = 0;
+  const accuracyNotes: string[] = [];
+
+  if (c0 && c1 && atr14 > 0) {
+    const r0 = Math.max(1e-9, c0.high - c0.low);
+    const b0 = Math.abs(c0.close - c0.open);
+    const uWick0 = c0.high - Math.max(c0.open, c0.close);
+    const lWick0 = Math.min(c0.open, c0.close) - c0.low;
+    const r1 = Math.max(1e-9, c1.high - c1.low);
+    const b1 = Math.abs(c1.close - c1.open);
+    const uWick1 = c1.high - Math.max(c1.open, c1.close);
+    const lWick1 = Math.min(c1.open, c1.close) - c1.low;
+
+    // Upper-wick rejection or oversized green spike hurts CALL continuation
+    if (
+      (c0.close > c0.open && b0 > atr14 * 2.15) ||
+      uWick0 > Math.max(b0 * 1.4, r0 * 0.48) ||
+      uWick1 > Math.max(b1 * 1.5, r1 * 0.5)
+    ) {
+      bullTrapPenalty += 8;
+      accuracyNotes.push('Upper-wick/exhaustion guard (-CALL)');
+    }
+
+    // Lower-wick rejection or oversized red spike hurts PUT continuation
+    if (
+      (c0.close < c0.open && b0 > atr14 * 2.15) ||
+      lWick0 > Math.max(b0 * 1.4, r0 * 0.48) ||
+      lWick1 > Math.max(b1 * 1.5, r1 * 0.5)
+    ) {
+      bearTrapPenalty += 8;
+      accuracyNotes.push('Lower-wick/exhaustion guard (-PUT)');
+    }
+  }
+
+  // Tangled sideways chop guard
+  const emaTangled = atr14 > 0 && Math.abs(ema9 - ema21) < atr14 * 0.08 && adxInfo.adx < 16;
+  const chopPenalty = emaTangled ? 7 : 0;
+
+  // Counter-HTF guard unless backed by strong RSI Divergence
+  if (mtfTrend === 'BEARISH' && ema21 < ema50 && rsiDivergence !== 'BULLISH') {
+    bullTrapPenalty += 6;
+  }
+  if (mtfTrend === 'BULLISH' && ema21 > ema50 && rsiDivergence !== 'BEARISH') {
+    bearTrapPenalty += 6;
+  }
+
+  const bullScore = Math.max(0, Math.min(100, Math.round(bullRaw - payoutPenalty - qualityPenalty - bullTrapPenalty - chopPenalty)));
+  const bearScore = Math.max(0, Math.min(100, Math.round(bearRaw - payoutPenalty - qualityPenalty - bearTrapPenalty - chopPenalty)));
 
   const directionalMargin = Math.abs(bullScore - bearScore);
   const direction: SignalDirection | 'NEUTRAL' =
-    directionalMargin < 6 ? 'NEUTRAL' : bullScore > bearScore ? 'CALL' : 'PUT';
+    directionalMargin < 8 ? 'NEUTRAL' : bullScore > bearScore ? 'CALL' : 'PUT';
 
   const bestScore = Math.max(bullScore, bearScore);
   const isCall = direction === 'CALL';
@@ -964,7 +1014,7 @@ export function analyzeMarketCandles(params: {
     supportResistanceScore: isCall ? srTotalBull : srTotalBear,
     volatilityScore: Math.min(15, isCall ? volPsychFundBull : volPsychFundBear),
     payoutPenalty: Math.round(payoutPenalty),
-    qualityPenalty,
+    qualityPenalty: qualityPenalty + chopPenalty + (isCall ? bullTrapPenalty : bearTrapPenalty),
   };
 
   // Quality Gates
@@ -990,6 +1040,9 @@ export function analyzeMarketCandles(params: {
   }
   if (volatilityRegime === 'DEAD_FLAT') {
     rejectionReasons.push('Dead-flat low volatility chop detected');
+  }
+  if (emaTangled) {
+    rejectionReasons.push('Sideways EMA tangle chop filtered for higher accuracy');
   }
 
   const qualified = rejectionReasons.length === 0;
