@@ -379,6 +379,12 @@ async function callTelegramApiRaw<T>(
       throw err;
     }
     const msg = err instanceof Error ? err.message : 'Network error';
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || msg.toLowerCase().includes('aborted'));
+    if (method === 'getUpdates' && isAbort) {
+      return { ok: false, result: null, description: 'POLL_ABORT_RETRY' };
+    }
     if (method !== 'setMessageReaction') {
       console.error(`[TelegramBot API] ${method} exception: ${msg}`);
     }
@@ -4111,11 +4117,15 @@ async function pollLoop() {
     try {
       const res = await callTelegramApiRaw<Array<TelegramUpdate & { update_id: number }>>('getUpdates', {
         offset: pollingOffset,
-        timeout: 20,
+        timeout: 15,
         allowed_updates: ['message', 'callback_query', 'my_chat_member', 'channel_post'],
-      }, 30000);
+      }, 35000);
 
       if (!res.ok) {
+        if (res.description === 'POLL_ABORT_RETRY') {
+          await sleepMs(500);
+          continue;
+        }
         botState.lastError = res.description || 'getUpdates failed';
         await sleepMs(3000);
         continue;
