@@ -350,6 +350,20 @@ export const api = {
       'admin',
     ),
 
+  adminStartChannelSession: (chatId: string) =>
+    requestJson<{ ok: boolean; message: string; channels: SignalChannelItem[] }>(
+      `/api/admin/channels/${encodeURIComponent(chatId)}/start-session`,
+      { method: 'POST' },
+      'admin',
+    ),
+
+  adminCloseChannelSession: (chatId: string) =>
+    requestJson<{ ok: boolean; message: string; channels: SignalChannelItem[] }>(
+      `/api/admin/channels/${encodeURIComponent(chatId)}/close-session`,
+      { method: 'POST' },
+      'admin',
+    ),
+
   adminDeleteChannel: (chatId: string) =>
     requestJson<{ ok: true; channels: SignalChannelItem[] }>(
       `/api/admin/channels/${encodeURIComponent(chatId)}`,

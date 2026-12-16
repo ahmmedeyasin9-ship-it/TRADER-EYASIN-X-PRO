@@ -463,6 +463,46 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        {liveActive ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setChannelBusyId(ch.chat_id);
+                              void api
+                                .adminCloseChannelSession(ch.chat_id)
+                                .then((res) => {
+                                  setChannels(res.channels);
+                                  setActionMsg(res.message);
+                                })
+                                .catch((err) => setActionMsg(err instanceof Error ? err.message : 'Close session failed.'))
+                                .finally(() => setChannelBusyId(null));
+                            }}
+                            className="min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap bg-rose-500/15 border border-rose-500/40 text-rose-300"
+                          >
+                            Close Session
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy || !ch.is_admin}
+                            onClick={() => {
+                              setChannelBusyId(ch.chat_id);
+                              void api
+                                .adminStartChannelSession(ch.chat_id)
+                                .then((res) => {
+                                  setChannels(res.channels);
+                                  setActionMsg(res.message);
+                                })
+                                .catch((err) => setActionMsg(err instanceof Error ? err.message : 'Start session failed.'))
+                                .finally(() => setChannelBusyId(null));
+                            }}
+                            className="min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap bg-emerald-500 text-slate-950 disabled:opacity-50"
+                          >
+                            Start Session
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           disabled={busy}
@@ -483,11 +523,11 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                           }}
                           className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap ${
                             liveActive
-                              ? 'bg-rose-500/15 border border-rose-500/30 text-rose-300'
-                              : 'bg-emerald-500 text-slate-950'
+                              ? 'bg-amber-500/15 border border-amber-500/30 text-amber-300'
+                              : 'bg-[#0B1221] border border-slate-700 text-slate-200'
                           }`}
                         >
-                          {liveActive ? 'Pause' : 'Start Auto'}
+                          {liveActive ? 'Pause' : 'Resume'}
                         </button>
 
                         <button

@@ -66,6 +66,8 @@ import {
 } from './server/analyzer.ts';
 import {
   addOrVerifyTelegramChannel,
+  bumpChannelSessionEpoch,
+  closeChannelSession,
   getBotOwnerId,
   getTelegramBotStatus,
   getTelegramWebhookSecret,
@@ -73,6 +75,7 @@ import {
   initTelegramBot,
   isBotOwner,
   setBotOwnerId,
+  startChannelSession,
   triggerImmediateChannelSignal,
 } from './server/telegramBot.ts';
 import { verifySignalsForUser } from './server/verifier.ts';
@@ -1464,8 +1467,25 @@ async function createServer() {
         return;
       }
       const body = req.body || {};
+      const nextEnabled =
+        typeof body.enabled === 'number'
+          ? body.enabled
+          : typeof body.enabled === 'boolean'
+            ? body.enabled
+              ? 1
+              : 0
+            : undefined;
+      if (nextEnabled !== undefined) {
+        bumpChannelSessionEpoch(chatId);
+      }
       const updated = updateSignalChannelSettings(chatId, {
-        enabled: typeof body.enabled === 'number' ? body.enabled : typeof body.enabled === 'boolean' ? (body.enabled ? 1 : 0) : undefined,
+        enabled: nextEnabled,
+        session_started_at:
+          nextEnabled === 0
+            ? null
+            : nextEnabled === 1
+              ? (existing.session_started_at ?? Date.now())
+              : undefined,
         tf_sec: typeof body.tf_sec === 'number' ? body.tf_sec : undefined,
         market_filter: body.market_filter === 'OTC' || body.market_filter === 'REAL' || body.market_filter === 'ALL' ? body.market_filter : undefined,
         interval_min: typeof body.interval_min === 'number' ? body.interval_min : undefined,
@@ -1473,6 +1493,30 @@ async function createServer() {
         post_results: typeof body.post_results === 'number' ? body.post_results : typeof body.post_results === 'boolean' ? (body.post_results ? 1 : 0) : undefined,
       });
       res.json({ ok: true, channel: updated, channels: listSignalChannels() });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/channels/:chatId/start-session', requireAdminAuth, async (req, res) => {
+    try {
+      const chatId = decodeURIComponent(req.params.chatId);
+      const result = await startChannelSession(chatId);
+      if (!result.ok) {
+        res.status(400).json({ ok: false, error: result.message });
+        return;
+      }
+      res.json({ ok: true, message: result.message, channels: listSignalChannels() });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/channels/:chatId/close-session', requireAdminAuth, async (req, res) => {
+    try {
+      const chatId = decodeURIComponent(req.params.chatId);
+      const result = await closeChannelSession(chatId);
+      res.json({ ok: result.ok, message: result.message, channels: listSignalChannels() });
     } catch (err) {
       handleApiError(res, err);
     }
@@ -1510,6 +1554,7 @@ async function createServer() {
 
   app.delete('/api/admin/channels/:chatId', requireAdminAuth, (req, res) => {
     const chatId = decodeURIComponent(req.params.chatId);
+    bumpChannelSessionEpoch(chatId);
     const deleted = deleteSignalChannel(chatId);
     if (!deleted) {
       res.status(404).json({ ok: false, error: 'Channel not found.' });

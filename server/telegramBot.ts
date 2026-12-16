@@ -172,6 +172,17 @@ let botSelfId: number | null = null;
 const pendingEmojiSlotByUser = new Map<string, string>();
 const chatQueues = new Map<number, Promise<void>>();
 const answeredCallbackIds = new Set<string>();
+const channelSessionEpoch = new Map<string, number>();
+
+export function getChannelSessionEpoch(chatId: string): number {
+  return channelSessionEpoch.get(chatId) ?? 0;
+}
+
+export function bumpChannelSessionEpoch(chatId: string): number {
+  const next = (channelSessionEpoch.get(chatId) ?? 0) + 1;
+  channelSessionEpoch.set(chatId, next);
+  return next;
+}
 
 interface TelegramUserObj {
   id: number;
@@ -2544,9 +2555,21 @@ function buildChannelSignalCaption(
 async function deliverChannelSignal(
   ch: SignalChannelRow,
   best: MarketAnalysisDiagnostics,
+  opts?: { requireEnabled?: boolean; expectedEpoch?: number },
 ): Promise<{ ok: boolean; signalId?: string; error?: string }> {
   if (best.direction === 'NEUTRAL') {
     return { ok: false, error: 'Neutral direction' };
+  }
+  if (opts?.requireEnabled) {
+    const freshCheck = getSignalChannel(ch.chat_id);
+    if (
+      !freshCheck ||
+      freshCheck.is_admin !== 1 ||
+      freshCheck.enabled !== 1 ||
+      (opts.expectedEpoch !== undefined && getChannelSessionEpoch(ch.chat_id) !== opts.expectedEpoch)
+    ) {
+      return { ok: false, error: 'Session closed' };
+    }
   }
   ensureChannelSystemUser();
 
@@ -2563,6 +2586,18 @@ async function deliverChannelSignal(
 
   const caption = buildChannelSignalCaption(best, ch, entryTime, signalId);
   const markup = buildChannelInlineMarkup();
+
+  if (opts?.requireEnabled) {
+    const beforeSend = getSignalChannel(ch.chat_id);
+    if (
+      !beforeSend ||
+      beforeSend.is_admin !== 1 ||
+      beforeSend.enabled !== 1 ||
+      (opts.expectedEpoch !== undefined && getChannelSessionEpoch(ch.chat_id) !== opts.expectedEpoch)
+    ) {
+      return { ok: false, error: 'Session closed' };
+    }
+  }
 
   const sentPhoto = await sendTelegramPhotoPng(
     numericChatId,
@@ -2620,11 +2655,15 @@ async function deliverChannelSignal(
 
 export async function triggerImmediateChannelSignal(
   chatId: string,
-  opts?: { silentIfNone?: boolean; allowSessionFallback?: boolean },
+  opts?: { silentIfNone?: boolean; allowSessionFallback?: boolean; requireEnabled?: boolean; expectedEpoch?: number },
 ): Promise<{ ok: boolean; status: 'SENT' | 'NO_VALID_SIGNAL' | 'ERROR'; message: string }> {
   const ch = getSignalChannel(chatId);
   if (!ch) return { ok: false, status: 'ERROR', message: 'Channel not found' };
   if (!ch.is_admin) return { ok: false, status: 'ERROR', message: 'Bot must be Channel Admin first' };
+  if (opts?.requireEnabled && ch.enabled !== 1) {
+    return { ok: false, status: 'NO_VALID_SIGNAL', message: 'Session is closed.' };
+  }
+  const expectedEpoch = opts?.expectedEpoch ?? getChannelSessionEpoch(chatId);
   if (!getBotToken()) return { ok: false, status: 'ERROR', message: 'Telegram bot token not configured' };
   if (!isNxeConfigured()) return { ok: false, status: 'ERROR', message: 'NXE_API_KEY not configured' };
 
@@ -2686,7 +2725,22 @@ export async function triggerImmediateChannelSignal(
       };
     }
 
-    const delivered = await deliverChannelSignal(ch, chosen);
+    if (opts?.requireEnabled) {
+      const latestCh = getSignalChannel(chatId);
+      if (
+        !latestCh ||
+        latestCh.is_admin !== 1 ||
+        latestCh.enabled !== 1 ||
+        getChannelSessionEpoch(chatId) !== expectedEpoch
+      ) {
+        return { ok: false, status: 'NO_VALID_SIGNAL', message: 'Session was closed before dispatch.' };
+      }
+    }
+
+    const delivered = await deliverChannelSignal(ch, chosen, {
+      requireEnabled: opts?.requireEnabled,
+      expectedEpoch,
+    });
     if (!delivered.ok) {
       return { ok: false, status: 'ERROR', message: delivered.error || 'Failed to post signal to channel' };
     }
@@ -2783,6 +2837,7 @@ export async function startChannelSession(
   if (!Number.isFinite(numericChatId)) return { ok: false, message: 'Invalid channel ID' };
 
   const nowMs = Date.now();
+  const epoch = bumpChannelSessionEpoch(ch.chat_id);
   const updated = updateSignalChannelSettings(ch.chat_id, {
     enabled: 1,
     session_started_at: nowMs,
@@ -2822,21 +2877,17 @@ export async function startChannelSession(
     return { ok: false, message: res.description || 'Failed to post session start banner' };
   }
 
-  // Immediately fire Signal #1 right after posting the Session Started banner
-  const firstSignal = await triggerImmediateChannelSignal(updated.chat_id, {
+  // Dispatch Signal #1 asynchronously so Close Session is never blocked in chatQueues
+  void triggerImmediateChannelSignal(updated.chat_id, {
     silentIfNone: true,
     allowSessionFallback: true,
+    requireEnabled: true,
+    expectedEpoch: epoch,
   });
 
-  if (firstSignal.ok) {
-    return {
-      ok: true,
-      message: `🚀 Session STARTED (${gapLabel}) & 1st signal posted in ${updated.title}!`,
-    };
-  }
   return {
     ok: true,
-    message: `🚀 Session STARTED (${gapLabel}) in ${updated.title} — continuous scanner is running.`,
+    message: `🚀 Session STARTED (${gapLabel}) in ${updated.title} — posting 1st signal now!`,
   };
 }
 
@@ -2846,13 +2897,15 @@ export async function closeChannelSession(
   const ch = getSignalChannel(chatId);
   if (!ch) return { ok: false, message: 'Channel not found' };
 
+  // Immediately invalidate any in-flight scans and persist enabled = 0 BEFORE awaiting Telegram API
+  bumpChannelSessionEpoch(ch.chat_id);
+  updateSignalChannelSettings(ch.chat_id, { enabled: 0, session_started_at: null });
+
   const numericChatId = Number(ch.chat_id);
   const nowMs = Date.now();
   const startOfDayMs = getBdStartOfDayMs(nowMs);
   const sinceMs = ch.session_started_at && ch.session_started_at > 0 ? ch.session_started_at : startOfDayMs;
   const stats = getChannelSessionStats(ch.chat_id, sinceMs);
-
-  updateSignalChannelSettings(ch.chat_id, { enabled: 0, session_started_at: null });
 
   if (!ch.is_admin || !Number.isFinite(numericChatId)) {
     return { ok: true, message: `🏁 Session closed for ${ch.title}` };
@@ -2910,6 +2963,11 @@ async function runChannelAutoSignalTick(): Promise<void> {
     return nowMs - ch.last_signal_at >= targetGapMs;
   });
   if (dueChannels.length === 0) return;
+
+  const epochMap = new Map<string, number>();
+  for (const ch of dueChannels) {
+    epochMap.set(ch.chat_id, getChannelSessionEpoch(ch.chat_id));
+  }
 
   channelTickRunning = true;
   try {
@@ -2973,11 +3031,22 @@ async function runChannelAutoSignalTick(): Promise<void> {
 
       for (const ch of chList) {
         // Re-verify channel wasn't closed mid-scan
+        const expectedEpoch = epochMap.get(ch.chat_id);
         const latestCh = getSignalChannel(ch.chat_id);
-        if (!latestCh || latestCh.enabled !== 1 || latestCh.is_admin !== 1) continue;
+        if (
+          !latestCh ||
+          latestCh.enabled !== 1 ||
+          latestCh.is_admin !== 1 ||
+          (expectedEpoch !== undefined && getChannelSessionEpoch(ch.chat_id) !== expectedEpoch)
+        ) {
+          continue;
+        }
         const chosen = candidates.find((a) => a.symbol !== latestCh.last_symbol) ?? candidates[0];
         if (!chosen) continue;
-        await deliverChannelSignal(latestCh, chosen);
+        await deliverChannelSignal(latestCh, chosen, {
+          requireEnabled: true,
+          expectedEpoch,
+        });
       }
     }
   } catch (err) {
@@ -3071,9 +3140,15 @@ export async function addOrVerifyTelegramChannel(
   });
 
   if (newlyActivated) {
+    const epoch = bumpChannelSessionEpoch(channel.chat_id);
     await sendOrEditMessage(chat.id, buildChannelWelcomeText(channel), buildChannelInlineMarkup());
     void notifyOwnersChannelActivated(channel);
-    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true, allowSessionFallback: true });
+    void triggerImmediateChannelSignal(channel.chat_id, {
+      silentIfNone: true,
+      allowSessionFallback: true,
+      requireEnabled: true,
+      expectedEpoch: epoch,
+    });
   }
 
   return { ok: true, channel, newlyActivated };
@@ -3118,9 +3193,15 @@ async function handleMyChatMemberUpdate(update: TelegramUpdate): Promise<void> {
   });
 
   if (newlyActivated) {
+    const epoch = bumpChannelSessionEpoch(channel.chat_id);
     await sendOrEditMessage(chat.id, buildChannelWelcomeText(channel), buildChannelInlineMarkup());
     await notifyOwnersChannelActivated(channel);
-    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true, allowSessionFallback: true });
+    void triggerImmediateChannelSignal(channel.chat_id, {
+      silentIfNone: true,
+      allowSessionFallback: true,
+      requireEnabled: true,
+      expectedEpoch: epoch,
+    });
   } else if (!isAdmin && existing && existing.is_admin === 1) {
     const owners = getBotOwnerIds();
     for (const ownerId of owners) {
@@ -3661,6 +3742,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
               );
             } else {
               const nextEnabled = ch.enabled ? 0 : 1;
+              bumpChannelSessionEpoch(ch.chat_id);
               updateSignalChannelSettings(ch.chat_id, {
                 enabled: nextEnabled,
                 session_started_at: nextEnabled ? (ch.session_started_at ?? Date.now()) : null,
@@ -3783,6 +3865,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         if (action === 'CH_DEL') {
           const channelId = parts[2];
           if (channelId) {
+            bumpChannelSessionEpoch(channelId);
             deleteSignalChannel(channelId);
             await sendAdminChannelsList(chatId, user, editMsgId, 'Channel removed from auto-signal list.');
           }
