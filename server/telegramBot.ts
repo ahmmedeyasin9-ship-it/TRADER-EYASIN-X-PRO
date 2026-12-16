@@ -114,8 +114,10 @@ function getPlatformPublicOrigin(): string | null {
 }
 
 function getMiniAppUrl(): string | null {
+  const savedMiniAppUrl = getBotSetting('mini_app_url')?.trim();
   const candidates = [
     process.env.MINI_APP_URL?.trim(),
+    savedMiniAppUrl,
     process.env.SHARED_APP_URL?.trim(),
     process.env.TELEGRAM_WEBHOOK_URL?.trim(),
     getPlatformPublicOrigin(),
@@ -133,6 +135,12 @@ function getMiniAppUrl(): string | null {
     }
   }
   return null;
+}
+
+function getMiniAppTabUrl(tab?: 'CHART' | 'AISCAN' | 'NEWS' | 'FUTURE' | 'PROFILE'): string | null {
+  const base = getMiniAppUrl();
+  if (!base) return null;
+  return tab ? `${base}/?tab=${tab}` : base;
 }
 
 interface TgReplyBtn {
@@ -636,16 +644,35 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
   const isBn = lang === 'bn';
   const map = getEmojiMap();
   const miniAppUrl = getMiniAppUrl();
+  const miniAppFutureUrl = getMiniAppTabUrl('FUTURE');
   const rows: TgInlineBtn[][] = [];
 
-  if (miniAppUrl && botState.miniAppEnabled) {
+  if (miniAppUrl) {
     rows.push([
       {
-        text: isBn ? '🚀 Open Mini App' : '🚀 Open Mini App',
+        text: '🚀 Open Mini App',
         web_app: { url: miniAppUrl },
         style: 'danger',
       },
     ]);
+  }
+
+  const futureRow: TgInlineBtn[] = [
+    makeBtn(
+      'future',
+      isBn ? 'Future Signal · HTF AI' : 'Future Signal · HTF AI',
+      '🔮',
+      'TOOL:FUTURE',
+      'success',
+      map,
+    ),
+  ];
+  if (miniAppFutureUrl) {
+    futureRow.push({
+      text: isBn ? '📲 Future Mini App' : '📲 Future in Mini App',
+      web_app: { url: miniAppFutureUrl },
+      style: 'primary',
+    });
   }
 
   rows.push(
@@ -653,16 +680,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
       makeBtn('live', 'Live Signal', '⚡', 'TOOL:LIVE', 'primary', map),
       makeBtn('auto', 'Auto Signal', '🤖', 'TOOL:AUTO', 'success', map),
     ],
-    [
-      makeBtn(
-        'future',
-        isBn ? 'Future Signal · HTF প্রো AI' : 'Future Signal · HTF AI',
-        '🔮',
-        'TOOL:FUTURE',
-        'success',
-        map,
-      ),
-    ],
+    futureRow,
     [
       makeBtn('checker', 'Checker', '🔍', 'TOOL:CHECKER', 'primary', map),
       makeBtn('perf', 'Bot Performance', '🏆', 'TOOL:PERF', 'primary', map),
@@ -1394,15 +1412,33 @@ async function deliverQualifiedSignal(params: {
   });
 
   const map = getEmojiMap();
-  const actionKeyboard: { inline_keyboard: TgInlineBtn[][] } = {
-    inline_keyboard: [
-      [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
-      [
-        makeBtn('checker', lang === 'bn' ? 'রেজাল্ট চেক' : 'Check Result', '🔍', `CHECK_SIG:${signalId}`, 'primary', map),
-        makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', 'TOOL:LIVE', 'primary', map),
-      ],
-      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+  const miniAppTargetUrl = mode === 'FUTURE' ? getMiniAppTabUrl('FUTURE') : getMiniAppUrl();
+  const signalActionRows: TgInlineBtn[][] = [
+    [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
+    [
+      makeBtn('checker', lang === 'bn' ? 'রেজাল্ট চেক' : 'Check Result', '🔍', `CHECK_SIG:${signalId}`, 'primary', map),
+      makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', 'TOOL:LIVE', 'primary', map),
     ],
+  ];
+  if (miniAppTargetUrl) {
+    signalActionRows.push([
+      {
+        text:
+          mode === 'FUTURE'
+            ? lang === 'bn'
+              ? '📲 Future Mini App খুলুন'
+              : '📲 Open Future in Mini App'
+            : lang === 'bn'
+              ? '📲 Mini App খুলুন'
+              : '📲 Open in Mini App',
+        web_app: { url: miniAppTargetUrl },
+        style: 'primary',
+      },
+    ]);
+  }
+  signalActionRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+  const actionKeyboard: { inline_keyboard: TgInlineBtn[][] } = {
+    inline_keyboard: signalActionRows,
   };
 
   const sentPhoto = await sendTelegramPhotoPng(
@@ -1564,14 +1600,26 @@ async function runBotScanner(
               topDiag,
             ].join('\n');
 
+      const noSignalMiniAppUrl = mode === 'FUTURE' ? getMiniAppTabUrl('FUTURE') : getMiniAppUrl();
+      const noSignalRows: TgInlineBtn[][] = [
+        [makeBtn('auto', lang === 'bn' ? 'আবার স্ক্যান করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
+      ];
+      if (noSignalMiniAppUrl) {
+        noSignalRows.push([
+          {
+            text: mode === 'FUTURE' ? '📲 Open Future in Mini App' : '📲 Open in Mini App',
+            web_app: { url: noSignalMiniAppUrl },
+            style: 'primary',
+          },
+        ]);
+      }
+      noSignalRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+
       await sendOrEditMessage(
         chatId,
         msg,
         {
-          inline_keyboard: [
-            [makeBtn('auto', lang === 'bn' ? 'আবার স্ক্যান করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
-            [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
-          ],
+          inline_keyboard: noSignalRows,
         },
         statusMsgId,
       );
@@ -1675,16 +1723,28 @@ async function runManualPairSignal(
         `<i>Reason: ${escapeHtml(analysis.rejectionReasons.join(' · ') || 'No clear directional edge')}</i>`,
       ].join('\n');
 
+      const manualMiniAppUrl = getMiniAppUrl();
+      const manualNoSigRows: TgInlineBtn[][] = [
+        [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', `ANALYZE_PAIR:${symbol}`, 'success', map)],
+        [makeBtn('live', lang === 'bn' ? 'Auto #1 Pair খুঁজুন' : 'Auto Detect #1 Pairs', '⚡', `SCAN_AUTO:${market.marketType}`, 'primary', map)],
+        [makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', `PAIRS:${market.marketType}:0`, 'primary', map)],
+      ];
+      if (manualMiniAppUrl) {
+        manualNoSigRows.push([
+          {
+            text: lang === 'bn' ? '📲 Mini App খুলুন' : '📲 Open in Mini App',
+            web_app: { url: manualMiniAppUrl },
+            style: 'primary',
+          },
+        ]);
+      }
+      manualNoSigRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+
       await sendOrEditMessage(
         chatId,
         msg,
         {
-          inline_keyboard: [
-            [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', `ANALYZE_PAIR:${symbol}`, 'success', map)],
-            [makeBtn('live', lang === 'bn' ? 'Auto #1 Pair খুঁজুন' : 'Auto Detect #1 Pairs', '⚡', `SCAN_AUTO:${market.marketType}`, 'primary', map)],
-            [makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', `PAIRS:${market.marketType}:0`, 'primary', map)],
-            [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
-          ],
+          inline_keyboard: manualNoSigRows,
         },
         statusMsgId,
       );
@@ -1734,9 +1794,14 @@ function buildChannelInlineMarkup(): { inline_keyboard: TgInlineBtn[][] } | unde
   if (botUsername) {
     rows.push([
       {
-        text: `${ce('brand', '💎', map).replace(/<[^>]+>/g, '')} Open ${botUsername ? '@' + botUsername : 'Signal Bot'}`,
+        text: `${ce('brand', '💎', map).replace(/<[^>]+>/g, '')} Open @${botUsername}`,
         url: `https://t.me/${botUsername}`,
         style: 'success',
+      },
+      {
+        text: '🔮 Future Mini App',
+        url: `https://t.me/${botUsername}?start=future`,
+        style: 'primary',
       },
     ]);
   }
@@ -4191,7 +4256,92 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       if (handled) return;
     }
 
-    if (text === '/start' || text === '⚡ Start Bot' || text === 'Start Bot') {
+    // Owner-only /miniapp <https://url> | /miniapp clear
+    if ((text === '/miniapp' || text.startsWith('/miniapp ')) && isBotOwner(tgId)) {
+      const arg = text.slice('/miniapp'.length).trim();
+      if (!arg) {
+        const current = getMiniAppUrl();
+        await sendOrEditMessage(
+          msg.chat.id,
+          current
+            ? `🚀 <b>Current Mini App URL:</b> <code>${escapeHtml(current)}</code>\nSend <code>/miniapp https://your-domain.com</code> to update.`
+            : '⚠️ <b>No public Mini App URL configured.</b>\nSend <code>/miniapp https://your-domain.com</code> to enable Open in Mini App buttons.',
+          current
+            ? {
+                inline_keyboard: [
+                  [{ text: '🚀 Open Mini App', web_app: { url: current }, style: 'danger' }],
+                  [{ text: '📲 Open Future in Mini App', web_app: { url: `${current}/?tab=FUTURE` }, style: 'primary' }],
+                ],
+              }
+            : undefined,
+        );
+        return;
+      }
+      if (arg.toLowerCase() === 'clear') {
+        setBotSetting('mini_app_url', '');
+        await sendOrEditMessage(msg.chat.id, '🧹 Cleared custom Mini App URL override.');
+        return;
+      }
+      if (!/^https:\/\//i.test(arg)) {
+        await sendOrEditMessage(msg.chat.id, '⚠️ Mini App URL must start with <code>https://</code>.');
+        return;
+      }
+      try {
+        const parsed = new URL(arg);
+        if (parsed.hostname.startsWith('ais-dev-')) {
+          await sendOrEditMessage(msg.chat.id, '⚠️ Cannot use private <code>ais-dev-*</code> URL. Use your published Render/Cloud Run URL.');
+          return;
+        }
+        setBotSetting('mini_app_url', parsed.origin);
+        botState.miniAppEnabled = true;
+        await callTelegramApi('setChatMenuButton', {
+          menu_button: {
+            type: 'web_app',
+            text: 'Mini App',
+            web_app: { url: parsed.origin },
+          },
+        });
+        await sendOrEditMessage(
+          msg.chat.id,
+          `✅ <b>Mini App URL Saved:</b> <code>${escapeHtml(parsed.origin)}</code>`,
+          {
+            inline_keyboard: [
+              [{ text: '🚀 Open Mini App', web_app: { url: parsed.origin }, style: 'danger' }],
+              [{ text: '📲 Open Future in Mini App', web_app: { url: `${parsed.origin}/?tab=FUTURE` }, style: 'primary' }],
+              [{ text: '🏠 Main Menu', callback_data: 'TOOL:MENU', style: 'success' }],
+            ],
+          },
+        );
+      } catch {
+        await sendOrEditMessage(msg.chat.id, '⚠️ Invalid URL format.');
+      }
+      return;
+    }
+
+    if (text === '/start future' || text === '/future') {
+      const futureAppUrl = getMiniAppTabUrl('FUTURE');
+      const map = getEmojiMap();
+      if (futureAppUrl) {
+        await sendOrEditMessage(
+          msg.chat.id,
+          lang === 'bn'
+            ? '🔮 <b>Future Signal · HTF AI Mini App</b>\nনিচের বাটনে ক্লিক করে সরাসরি Mini App-এর <b>Future Signal</b> ট্যাবে যান অথবা বটের ভেতরেই স্ক্যান করুন।'
+            : '🔮 <b>Future Signal · HTF AI Mini App</b>\nTap below to launch directly into the <b>Future Signal</b> tab in the Mini App or scan inside the bot.',
+          {
+            inline_keyboard: [
+              [{ text: '🚀 Open Future in Mini App', web_app: { url: futureAppUrl }, style: 'success' }],
+              [makeBtn('future', 'Scan Future Signal in Bot', '🔮', 'TOOL:FUTURE', 'primary', map)],
+              [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+            ],
+          },
+        );
+      } else {
+        await dispatchTool(msg.chat.id, user, 'FUTURE');
+      }
+      return;
+    }
+
+    if (text === '/start' || text.startsWith('/start ') || text === '⚡ Start Bot' || text === 'Start Bot') {
       await sendToolsMenu(msg.chat.id, lang, true, user);
       return;
     }
@@ -4385,16 +4535,8 @@ export async function initTelegramBot(): Promise<void> {
 
   const platformOrigin = getPlatformPublicOrigin();
   const miniAppUrl = getMiniAppUrl();
-  let miniAppReachable = false;
-  if (miniAppUrl) {
-    const check = await isPublicOriginLive(miniAppUrl);
-    miniAppReachable = check.ok || (Boolean(platformOrigin) && miniAppUrl === platformOrigin && check.status !== 404 && check.status !== 403);
-    if (!miniAppReachable) {
-      botState.lastError = `Public URL (${miniAppUrl}) returned ${check.status ? `HTTP ${check.status}` : 'unreachable'} — deploy/publish first`;
-    }
-  }
 
-  if (miniAppUrl && miniAppReachable) {
+  if (miniAppUrl) {
     const menuRes = await callTelegramApi('setChatMenuButton', {
       menu_button: {
         type: 'web_app',

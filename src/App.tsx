@@ -29,6 +29,29 @@ import type {
 
 type MiniAppTab = 'CHART' | 'AISCAN' | 'NEWS' | 'FUTURE' | 'PROFILE';
 
+function parseMiniAppTab(raw?: string | null): MiniAppTab | null {
+  if (!raw) return null;
+  const norm = raw.trim().toUpperCase().replace(/[^A-Z]/g, '');
+  if (norm === 'FUTURE' || norm === 'FUTURES') return 'FUTURE';
+  if (norm === 'AISCAN' || norm === 'AI') return 'AISCAN';
+  if (norm === 'NEWS' || norm === 'CALENDAR') return 'NEWS';
+  if (norm === 'PROFILE' || norm === 'RESULTS') return 'PROFILE';
+  if (norm === 'CHART' || norm === 'REALCHART' || norm === 'LIVE') return 'CHART';
+  return null;
+}
+
+function getInitialMiniAppTab(): MiniAppTab {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = parseMiniAppTab(params.get('tab') || params.get('mode'));
+    if (fromQuery) return fromQuery;
+  } catch {
+    // ignore URL parsing errors
+  }
+  const fromStartParam = parseMiniAppTab(getTelegramWebApp()?.initDataUnsafe?.start_param);
+  return fromStartParam ?? 'CHART';
+}
+
 function safeStorageGet(key: string): string | null {
   try {
     return window.localStorage.getItem(key);
@@ -60,7 +83,7 @@ function getOrCreatePreviewTgId(): string {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<MiniAppTab>('CHART');
+  const [activeTab, setActiveTab] = useState<MiniAppTab>(() => getInitialMiniAppTab());
   const [lang, setLang] = useState<AppLang>(() => {
     const saved = safeStorageGet('app_lang');
     return saved === 'bn' ? 'bn' : 'en';

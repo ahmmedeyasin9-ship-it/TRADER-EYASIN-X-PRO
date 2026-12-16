@@ -76,6 +76,7 @@ export function getTelegramWebApp() {
       WebApp?: {
         initData?: string;
         initDataUnsafe?: {
+          start_param?: string;
           user?: {
             id: number;
             username?: string;
