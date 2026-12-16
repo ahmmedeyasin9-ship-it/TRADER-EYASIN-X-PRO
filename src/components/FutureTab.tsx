@@ -20,13 +20,14 @@ interface Props {
   quota: DailySignalQuota | null;
   onSignalRecorded: () => void;
   onOpenPlans: () => void;
+  onWinCelebration?: (info: { title: string; subtitle: string; badgeText: string }) => void;
 }
 
 type FutureSubTab = 'GENERATE' | 'CHECKER';
 type GapMode = 'TIGHT' | 'BALANCED' | 'WIDE';
 type DateMode = 'AUTO' | 'TODAY' | 'YESTERDAY';
 
-export function FutureTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
+export function FutureTab({ quota, onSignalRecorded, onOpenPlans, onWinCelebration }: Props) {
   const [subTab, setSubTab] = useState<FutureSubTab>('GENERATE');
   const isPaid = Boolean(quota?.isPaid);
   const maxSignals = isPaid ? 10 : 3;
@@ -122,6 +123,14 @@ export function FutureTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
         dateMode,
       });
       setCheckResult(res);
+      const totalWins = res.summary.wins + res.summary.mtgWins;
+      if (totalWins > 0 && onWinCelebration) {
+        onWinCelebration({
+          title: 'FUTURE WIN · CASH IN!',
+          subtitle: `${totalWins} Winning Signal${totalWins > 1 ? 's' : ''} (${res.summary.mtgWins} MTG)`,
+          badgeText: res.summary.winRatePct !== null ? `${res.summary.winRatePct}% WR` : `${totalWins}W`,
+        });
+      }
     } catch (err) {
       setCheckError(err instanceof Error ? err.message : 'Unable to check results.');
     } finally {

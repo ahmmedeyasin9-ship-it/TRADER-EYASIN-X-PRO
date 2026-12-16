@@ -779,7 +779,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
       makeBtn('perf', 'Bot Performance', '🏆', 'TOOL:PERF', 'primary', map),
     ],
     [
-      makeBtn('volatility', 'Volatility Scanner', '📊', 'TOOL:VOLATILITY', 'primary', map),
+      makeBtn('volatility', 'Volatility', '📊', 'TOOL:VOLATILITY', 'primary', map),
       makeBtn('pulse', 'Market Pulse', '📡', 'TOOL:PULSE', 'primary', map),
     ],
     [
@@ -832,7 +832,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
       makeBtn(
         'shield',
         isBn ? 'ওনার এডমিন প্যানেল' : 'Owner Admin Panel',
-        '🛡',
+        '🛡️',
         'TOOL:ADMIN',
         'danger',
         map,
@@ -1001,13 +1001,14 @@ async function sendToolsMenu(
     const filterLabel = user.preferred_market_filter || 'ALL';
     const mtgLabel = getMtgLabel(user);
     const planLine = q.isPaid
-      ? `${crownIcon} <b>Plan:</b> <code>${escapeHtml(user.membership_plan)} PRO</code> · <code>UNLIMITED</code>`
-      : `🆓 <b>Plan:</b> <code>FREE</code> · ${liveIcon} Live <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} Future <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
+      ? `${crownIcon} <b>Plan:</b> <code>${escapeHtml(user.membership_plan)} PRO</code> · ✨ <code>UNLIMITED</code>`
+      : `🎫 <b>Plan:</b> <code>FREE</code> · ${liveIcon} Live <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} Future <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
     cardHtml = [
       `<blockquote><b>${brandIcon} TRADER EYASIN X PRO</b>`,
       planLine,
       `${settingsIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(filterLabel)}</code> · <code>${escapeHtml(mtgLabel)}</code>`,
-      `${resultsIcon} <b>Today:</b> <code>${today.wins}W - ${today.losses}L</code> · 👨🏻‍💻 <code>@tradereyasin7</code></blockquote>`,
+      `${resultsIcon} <b>Today:</b> <code>${today.wins}W - ${today.losses}L</code>`,
+      `💎 <b>Developer:</b> 👨‍💻 @tradereyasin7</blockquote>`,
     ].join('\n');
   }
 
@@ -1053,25 +1054,25 @@ async function sendMembershipGateMessage(
         `🛡 <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
         `📊 <b>আজকের ফ্রি কোটা:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
         '',
-        `🆓 <b>ফ্রি প্ল্যান:</b> প্রতিদিন <code>${FREE_DAILY_LIMITS.LIVE}</code>টি Live ও <code>${FREE_DAILY_LIMITS.FUTURE}</code>টি Future Signal`,
+        `🎫 <b>ফ্রি প্ল্যান:</b> প্রতিদিন <code>${FREE_DAILY_LIMITS.LIVE}</code>টি Live ও <code>${FREE_DAILY_LIMITS.FUTURE}</code>টি Future Signal`,
         `${crownIcon} <b>পেইড আনলিমিটেড প্ল্যান:</b>`,
         '• <b>WEEKLY PRO:</b> <code>$7</code> (৭ দিন — আনলিমিটেড)',
         '• <b>MONTHLY PRO:</b> <code>$15</code> (৩০ দিন — আনলিমিটেড)',
         '',
-        '<i>অ্যাক্টিভেশনের জন্য নিচের বাটনে চাপ দিন অথবা যোগাযোগ করুন: @tradereyasin7</i>',
+        '<i>অ্যাক্টিভেশনের জন্য নিচের বাটনে চাপ দিন অথবা যোগাযোগ করুন:</i> 👨‍💻 @tradereyasin7',
       ].join('\n')
     : [
         `<blockquote>${header}`,
         `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
-        `🛡 <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
+        `🛡️ <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
         `📊 <b>Today Quota:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
         '',
-        `🆓 <b>Free Plan:</b> <code>${FREE_DAILY_LIMITS.LIVE}</code> Live &amp; <code>${FREE_DAILY_LIMITS.FUTURE}</code> Future Signals/day`,
+        `🎫 <b>Free Plan:</b> <code>${FREE_DAILY_LIMITS.LIVE}</code> Live &amp; <code>${FREE_DAILY_LIMITS.FUTURE}</code> Future Signals/day`,
         `${crownIcon} <b>Paid Unlimited Plans:</b>`,
         '• <b>WEEKLY PRO:</b> <code>$7</code> (7 days — Unlimited)',
         '• <b>MONTHLY PRO:</b> <code>$15</code> (30 days — Unlimited)',
         '',
-        '<i>Tap below to request instant activation or contact @tradereyasin7.</i>',
+        '<i>Tap below to request instant activation or contact:</i> 👨‍💻 @tradereyasin7',
       ].join('\n');
 
   const markup: { inline_keyboard: TgInlineBtn[][] } = {
@@ -1428,15 +1429,15 @@ function buildSignalCaption(params: {
     `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
     `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
     `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
-    `✅ <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
+    `🔥 <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
     `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
-    `⏱ <b>Timeframe:</b> <code>${escapeHtml(tfText)}</code>`,
+    `⏳ <b>Timeframe:</b> <code>${escapeHtml(tfText)}</code>`,
     `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
     `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
     '',
-    `<blockquote>💡 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
+    `<blockquote>🧠 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
     quotaLine,
-    '👨🏻‍💻 <b>Developer:</b> @tradereyasin7',
+    '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
   ].join('\n');
 }
 
@@ -1930,9 +1931,9 @@ async function sendTradeResultCard(
 
   const outcomeBanner =
     outcomeShort === 'WIN'
-      ? `${winIcon}✨ <b>WIN</b> ✨${winIcon}`
+      ? `💸💵 ${winIcon} <b>WIN · CASH IN!</b> ${winIcon} 💵💸`
       : outcomeShort === 'MTG 1 WIN'
-        ? `${winIcon}✨ <b>MTG 1 WIN</b> ✨${winIcon}`
+        ? `💸🪙 ${winIcon} <b>MTG 1 WIN · CASH IN!</b> ${winIcon} 🪙💸`
         : outcomeShort === 'DRAW'
           ? '⚖️ <b>DRAW</b> ⚖️'
           : `${lossIcon} <b>LOSS</b> ${lossIcon}`;
@@ -1950,7 +1951,7 @@ async function sendTradeResultCard(
     `📉 <b>Entry:</b> <code>${sig.reference_price.toFixed(sig.precision)}</code>`,
     `📈 <b>Exit:</b> <code>${exitPrice.toFixed(sig.precision)}</code></blockquote>`,
     '',
-    `${brandIcon} <b>TRADER EYASIN X PRO</b> · @tradereyasin7`,
+    `${brandIcon} <b>TRADER EYASIN X PRO</b> · 👨‍💻 @tradereyasin7`,
   ].join('\n');
 
   let candles: Array<{ time: number; open: number; high: number; low: number; close: number }> = [];
@@ -2358,7 +2359,7 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
           ]
         : []),
       '',
-      '👨🏻‍💻 <b>CONTRACT DEVELOPER:</b> @tradereyasin7',
+      '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
     ];
     await sendOrEditMessage(chatId, lines.join('\n'), menuBtn, activeEditId);
     return;
@@ -2675,7 +2676,7 @@ function buildChannelWelcomeText(ch: SignalChannelRow): string {
     `${shieldIcon} <b>MTG:</b> <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct Only'}</code> · <b>Auto Results:</b> <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
     '',
     '📡 <i>Qualified high-probability #1 setups and verified WIN/LOSS screenshots will auto-post here 24/7.</i>',
-    '👨🏻‍💻 <b>Developer:</b> @tradereyasin7',
+    '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
   ].join('\n');
 }
 
@@ -2693,7 +2694,7 @@ function buildChannelSignalCaption(
   const resIcon = ce('results', '📈', map);
   const payIcon = ce('payout', '💰', map);
   const clockIcon = ce('clock', '🕒', map);
-  const shieldIcon = ce('shield', '🛡', map);
+  const shieldIcon = ce('shield', '🛡️', map);
   const dirIcon =
     best.direction === 'CALL'
       ? `${ce('call', '🟢', map)} CALL ▲`
@@ -2710,15 +2711,15 @@ function buildChannelSignalCaption(
     `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
     `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
     `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
-    `✅ <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
+    `🔥 <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
     `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
-    `⏱ <b>Timeframe:</b> <code>${escapeHtml(best.timeframeLabel.toUpperCase())}</code>`,
+    `⏳ <b>Timeframe:</b> <code>${escapeHtml(best.timeframeLabel.toUpperCase())}</code>`,
     `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
     `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
     '',
-    `<blockquote>💡 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
+    `<blockquote>🧠 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
     `${crownIcon} <b>Channel Broadcast:</b> <code>AUTO 24/7</code>`,
-    '👨🏻‍💻 <b>Developer:</b> @tradereyasin7',
+    '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
   ].join('\n');
 }
 
@@ -3032,7 +3033,7 @@ export async function startChannelSession(
     `${clockIcon} <b>Started At:</b> <code>${bdTime}</code>`,
     '',
     `<blockquote>⚡ <b>20-Strategy Continuous Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
-    '👨🏻‍💻 <b>Admin:</b> @tradereyasin7',
+    '🛡️ <b>Admin:</b> 👨‍💻 @tradereyasin7',
   ].join('\n');
 
   const res = await callTelegramApiRaw('sendMessage', {
@@ -3098,8 +3099,8 @@ export async function closeChannelSession(
     `❌ <b>Losses:</b> <code>${stats.losses}</code> · ➖ <b>Draws:</b> <code>${stats.draws}</code>`,
     `${crownIcon} <b>Session Win Rate:</b> <code>${wrText}</code>`,
     '',
-    `<blockquote>🛡 <b>Stay Disciplined!</b> Book your profits & wait for the next live session announcement.</blockquote>`,
-    '👨🏻‍💻 <b>Admin:</b> @tradereyasin7',
+    `<blockquote>🛡️ <b>Stay Disciplined!</b> Book your profits & wait for the next live session announcement.</blockquote>`,
+    '🛡️ <b>Admin:</b> 👨‍💻 @tradereyasin7',
   ].join('\n');
 
   const res = await callTelegramApiRaw('sendMessage', {
@@ -4298,8 +4299,8 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         await sendOrEditMessage(
           chatId,
           lang === 'bn'
-            ? `<blockquote>✅ <b>${plan} প্ল্যান রিকোয়েস্ট (#${rec.id}) জমা হয়েছে!</b>\n📌 স্ট্যাটাস: <code>PENDING_VERIFICATION</code>\n🆔 আপনার TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nঅ্যাক্টিভেশনের জন্য যোগাযোগ করুন: @tradereyasin7`
-            : `<blockquote>✅ <b>${plan} activation request (#${rec.id}) submitted!</b>\n📌 Status: <code>PENDING_VERIFICATION</code>\n🆔 Your TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nContact @tradereyasin7 to activate your Unlimited Pro plan.`,
+            ? `<blockquote>✅ <b>${plan} প্ল্যান রিকোয়েস্ট (#${rec.id}) জমা হয়েছে!</b>\n📌 স্ট্যাটাস: <code>PENDING_VERIFICATION</code>\n🆔 আপনার TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nঅ্যাক্টিভেশনের জন্য যোগাযোগ করুন: 👨‍💻 @tradereyasin7`
+            : `<blockquote>✅ <b>${plan} activation request (#${rec.id}) submitted!</b>\n📌 Status: <code>PENDING_VERIFICATION</code>\n🆔 Your TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nContact 👨‍💻 @tradereyasin7 to activate your Unlimited Pro plan.`,
           {
             inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
           },

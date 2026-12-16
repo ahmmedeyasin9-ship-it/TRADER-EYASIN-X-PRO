@@ -66,6 +66,82 @@ button:not(:disabled):active {
   animation: winGlowPulse 2.4s ease-in-out infinite;
 }
 
+@keyframes moneyFallRain {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -12vh, 0) rotateZ(0deg) rotateY(0deg) scale(0.75);
+  }
+  12% {
+    opacity: 1;
+  }
+  78% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--money-drift, 32px), 108vh, 0) rotateZ(var(--money-spin, 220deg)) rotateY(360deg) scale(1.08);
+  }
+}
+
+@keyframes moneyBurstFountain {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 102vh, 0) rotateZ(0deg) scale(0.6);
+  }
+  14% {
+    opacity: 1;
+  }
+  48% {
+    opacity: 1;
+    transform: translate3d(calc(var(--money-drift, 30px) * 0.6), 24vh, 0) rotateZ(calc(var(--money-spin, 180deg) * 0.5)) rotateY(180deg) scale(1.18);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--money-drift, 40px), 106vh, 0) rotateZ(var(--money-spin, 300deg)) rotateY(360deg) scale(0.85);
+  }
+}
+
+@keyframes winBannerPop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -24px, 0) scale(0.88);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, 4px, 0) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.money-rain-particle {
+  position: fixed;
+  top: -10vh;
+  user-select: none;
+  will-change: transform, opacity;
+  filter: drop-shadow(0 6px 12px rgba(16, 185, 129, 0.35));
+  animation-name: moneyFallRain;
+  animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  animation-fill-mode: forwards;
+}
+
+.money-fountain-particle {
+  position: fixed;
+  top: 0;
+  user-select: none;
+  will-change: transform, opacity;
+  filter: drop-shadow(0 6px 14px rgba(251, 191, 36, 0.4));
+  animation-name: moneyBurstFountain;
+  animation-timing-function: cubic-bezier(0.18, 0.89, 0.32, 1.05);
+  animation-fill-mode: forwards;
+}
+
+.win-banner-pop {
+  animation: winBannerPop 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 /* Subtle custom scrollbar for dark fintech tables */
 ::-webkit-scrollbar {
   width: 6px;

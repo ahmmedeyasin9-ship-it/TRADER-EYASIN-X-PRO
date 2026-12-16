@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart2,
   Camera,
@@ -18,6 +18,7 @@ import { MembershipView } from './components/MembershipView';
 import { NewsTab } from './components/NewsTab';
 import { ProfileTab } from './components/ProfileTab';
 import { RealChartTab } from './components/RealChartTab';
+import { WinMoneyCelebration, type WinCelebrationPayload } from './components/WinMoneyCelebration';
 import { TRANSLATIONS, type AppLang } from './i18n';
 import type {
   DailySignalQuota,
@@ -100,6 +101,12 @@ export default function App() {
   // Modals for Plans and Owner-Only Admin Console
   const [plansModalOpen, setPlansModalOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [winCelebration, setWinCelebration] = useState<WinCelebrationPayload | null>(null);
+  const seenWinIdsRef = useRef<Set<string> | null>(null);
+
+  const triggerWinCelebration = useCallback((info: Omit<WinCelebrationPayload, 'id'>) => {
+    setWinCelebration({ id: Date.now(), ...info });
+  }, []);
 
   const t = TRANSLATIONS[lang];
 
@@ -166,6 +173,13 @@ export default function App() {
         if (authRes.quota) setQuota(authRes.quota);
         const sigRes = await api.getSignals();
         if (active) {
+          const initialWins = new Set<string>();
+          for (const s of sigRes.signals) {
+            if (s.status === 'ACCURATE' || s.status === 'MTG_1_ACCURATE') {
+              initialWins.add(s.id);
+            }
+          }
+          seenWinIdsRef.current = initialWins;
           setSignals(sigRes.signals);
           setStats(sigRes.stats);
         }
@@ -183,6 +197,51 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Watch for newly settled WIN trades -> launch flying money celebration
+  useEffect(() => {
+    if (!seenWinIdsRef.current) return;
+    const seen = seenWinIdsRef.current;
+    const newlyWon = signals.find(
+      (s) => (s.status === 'ACCURATE' || s.status === 'MTG_1_ACCURATE') && !seen.has(s.id),
+    );
+    for (const s of signals) {
+      if (s.status === 'ACCURATE' || s.status === 'MTG_1_ACCURATE') {
+        seen.add(s.id);
+      }
+    }
+    if (newlyWon) {
+      triggerWinCelebration({
+        title: newlyWon.status === 'MTG_1_ACCURATE' ? 'MTG 1 WIN · CASH IN!' : 'TRADE WON · CASH IN!',
+        subtitle: `${newlyWon.market_name} · ${newlyWon.direction}`,
+        badgeText: `+${newlyWon.payout}%`,
+      });
+    }
+  }, [signals, triggerWinCelebration]);
+
+  // Auto-verify pending trades whose settlement candle has closed
+  useEffect(() => {
+    if (booting || !user) return;
+    const hasPending = signals.some((s) => s.status === 'PENDING_VERIFICATION');
+    if (!hasPending) return;
+
+    const timer = setInterval(() => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const due = signals.some((s) => s.status === 'PENDING_VERIFICATION' && nowSec >= s.expiry_candle_time);
+      if (!due) return;
+      void api
+        .verifySignals()
+        .then((res) => {
+          setSignals(res.signals);
+          setStats(res.stats);
+        })
+        .catch(() => {
+          // ignore transient verify errors
+        });
+    }, 10000);
+
+    return () => clearInterval(timer);
+  }, [booting, user, signals]);
 
   const handleOpenAdmin = async () => {
     if (!user?.isAdmin) return;
@@ -246,7 +305,7 @@ export default function App() {
             rel="noopener noreferrer"
             className="inline-flex items-center justify-center min-h-[42px] px-5 rounded-xl bg-blue-600 text-white text-xs font-semibold"
           >
-            Contact @tradereyasin7
+            👨‍💻 Contact @tradereyasin7
           </a>
         </div>
       </div>
@@ -376,6 +435,7 @@ export default function App() {
             quota={quota}
             onSignalRecorded={() => void refreshProfile()}
             onOpenPlans={() => setPlansModalOpen(true)}
+            onWinCelebration={triggerWinCelebration}
           />
         )}
 
@@ -469,6 +529,10 @@ export default function App() {
           </div>
         </div>
       )}
+      <WinMoneyCelebration
+        celebration={winCelebration}
+        onDone={() => setWinCelebration(null)}
+      />
     </div>
   );
 }

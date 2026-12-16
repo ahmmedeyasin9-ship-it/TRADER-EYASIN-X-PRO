@@ -277,7 +277,7 @@ export function ProfileView({
             rel="noopener noreferrer"
             className="text-cyan-300 hover:underline font-semibold"
           >
-            @tradereyasin7
+            👨‍💻 @tradereyasin7
           </a>
         </div>
       </section>
