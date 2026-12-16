@@ -29,6 +29,10 @@ export function AdminView({ t, onMembershipChanged }: Props) {
   const [emojiSlots, setEmojiSlots] = useState<Array<{ slot: string; label: string; defaultFallback: string }>>([]);
   const [customEmojis, setCustomEmojis] = useState<Record<string, { slot: string; emoji_id: string; fallback: string }>>({});
   const [emojiDrafts, setEmojiDrafts] = useState<Record<string, string>>({});
+  const [emojiPackUrl, setEmojiPackUrl] = useState('');
+  const [emojiNotice, setEmojiNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [lastEmojiError, setLastEmojiError] = useState<string | null>(null);
+  const [emojiBusy, setEmojiBusy] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -55,6 +59,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
       setPayments(pRes.payments);
       setScannerCfg(cRes.config);
       setEmojiOwnerId(eRes.ownerTelegramId);
+      setLastEmojiError(eRes.lastEmojiError ?? null);
       setEmojiSlots(eRes.slots);
       setCustomEmojis(eRes.emojis);
       const drafts: Record<string, string> = {};
@@ -828,85 +833,210 @@ export function AdminView({ t, onMembershipChanged }: Props) {
             <div>
               <h2 className="text-base font-semibold text-slate-100">Telegram Premium Custom Emojis</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Set your Bot Owner TG ID, then send Premium Emojis or a t.me/addemoji/PackName link directly to @tbs_zone_bot — or paste custom_emoji_id values below.
+                Set Bot Owner TG ID, then send Premium Emojis or a <code className="text-slate-200">t.me/addemoji/PackName</code> link in Telegram or paste below.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                void api.adminResetCustomEmojis().then((res) => {
-                  setCustomEmojis(res.emojis);
-                  const cleared: Record<string, string> = {};
-                  for (const s of emojiSlots) cleared[s.slot] = '';
-                  setEmojiDrafts(cleared);
-                  setActionMsg('Reset all custom emoji slots to default Unicode emojis.');
-                });
-              }}
-              className="min-h-[40px] px-3.5 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 text-xs font-medium whitespace-nowrap shrink-0"
-            >
-              Reset All Defaults
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={emojiBusy === 'TEST'}
+                onClick={() => {
+                  setEmojiBusy('TEST');
+                  setEmojiNotice(null);
+                  void api
+                    .adminTestCustomEmoji()
+                    .then((res) => {
+                      setLastEmojiError(res.lastEmojiError ?? null);
+                      if (res.ok && !res.error) {
+                        setEmojiNotice({ kind: 'ok', text: res.message || 'Live Telegram test succeeded!' });
+                      } else {
+                        setEmojiNotice({ kind: 'err', text: res.error || res.message || 'Telegram rejected custom emoji.' });
+                      }
+                    })
+                    .catch((err) =>
+                      setEmojiNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Test failed.' }),
+                    )
+                    .finally(() => setEmojiBusy(null));
+                }}
+                className="min-h-[40px] px-3.5 rounded-lg bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30 text-xs font-medium whitespace-nowrap disabled:opacity-50"
+              >
+                {emojiBusy === 'TEST' ? 'Testing...' : 'Test in Telegram'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void api.adminResetCustomEmojis().then((res) => {
+                    setCustomEmojis(res.emojis);
+                    setLastEmojiError(null);
+                    const cleared: Record<string, string> = {};
+                    for (const s of emojiSlots) cleared[s.slot] = '';
+                    setEmojiDrafts(cleared);
+                    setEmojiNotice({ kind: 'ok', text: 'Reset all custom emoji slots to default Unicode emojis.' });
+                  });
+                }}
+                className="min-h-[40px] px-3.5 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 text-xs font-medium whitespace-nowrap"
+              >
+                Reset All Defaults
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-2">
-            <input
-              type="text"
-              value={emojiOwnerId}
-              onChange={(e) => setEmojiOwnerId(e.target.value)}
-              placeholder="Bot Owner Telegram ID (e.g. 6123456789)"
-              className="flex-1 min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-sm text-slate-100 font-mono"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                void api
-                  .adminSetEmojiOwner(emojiOwnerId)
-                  .then((res) => setActionMsg(`Emoji Owner set to TG ID ${res.ownerTelegramId}. Send /emoji or Premium Emojis directly in Telegram chat!`))
-                  .catch((err) => setActionMsg(err instanceof Error ? err.message : 'Failed to save owner ID.'));
-              }}
-              className="min-h-[44px] px-4 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs whitespace-nowrap"
+          {emojiNotice && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                emojiNotice.kind === 'ok'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                  : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+              }`}
             >
-              Save Owner TG ID
-            </button>
+              {emojiNotice.text}
+            </div>
+          )}
+
+          {lastEmojiError && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+              <div className="font-semibold mb-0.5">Telegram Custom Emoji Warning</div>
+              <div>{lastEmojiError}</div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={emojiOwnerId}
+                onChange={(e) => setEmojiOwnerId(e.target.value)}
+                placeholder="Bot Owner Telegram ID (e.g. 6123456789)"
+                className="flex-1 min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-sm text-slate-100 font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setEmojiNotice(null);
+                  void api
+                    .adminSetEmojiOwner(emojiOwnerId)
+                    .then((res) =>
+                      setEmojiNotice({
+                        kind: 'ok',
+                        text: `Emoji Owner set to TG ID ${res.ownerTelegramId}. Send /emoji or Premium Emojis in Telegram chat!`,
+                      }),
+                    )
+                    .catch((err) =>
+                      setEmojiNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to save owner ID.' }),
+                    );
+                }}
+                className="min-h-[44px] px-4 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs whitespace-nowrap"
+              >
+                Save Owner TG ID
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={emojiPackUrl}
+                onChange={(e) => setEmojiPackUrl(e.target.value)}
+                placeholder="t.me/addemoji/PackName or PackName"
+                className="flex-1 min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-sm text-slate-100 font-mono"
+              />
+              <button
+                type="button"
+                disabled={emojiBusy === 'PACK'}
+                onClick={() => {
+                  setEmojiBusy('PACK');
+                  setEmojiNotice(null);
+                  void api
+                    .adminImportCustomEmojiPack(emojiPackUrl)
+                    .then((res) => {
+                      setCustomEmojis(res.emojis);
+                      setLastEmojiError(res.lastEmojiError ?? null);
+                      const drafts: Record<string, string> = {};
+                      for (const s of emojiSlots) {
+                        drafts[s.slot] = res.emojis[s.slot]?.emoji_id || '';
+                      }
+                      setEmojiDrafts(drafts);
+                      setEmojiNotice({
+                        kind: 'ok',
+                        text: `Imported ${res.imported} custom emojis from "${res.packName}"!`,
+                      });
+                    })
+                    .catch((err) =>
+                      setEmojiNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Pack import failed.' }),
+                    )
+                    .finally(() => setEmojiBusy(null));
+                }}
+                className="min-h-[44px] px-4 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-xs whitespace-nowrap disabled:opacity-50"
+              >
+                {emojiBusy === 'PACK' ? 'Importing...' : 'Import Pack'}
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {emojiSlots.map((slotMeta) => {
               const val = emojiDrafts[slotMeta.slot] ?? '';
-              const active = Boolean(customEmojis[slotMeta.slot]);
+              const saved = customEmojis[slotMeta.slot];
+              const active = Boolean(saved);
+              const isSaving = emojiBusy === slotMeta.slot;
               return (
                 <div
                   key={slotMeta.slot}
-                  className="p-3 rounded-xl bg-[#05080F] border border-slate-800/80 flex items-center gap-2"
+                  className="p-3 rounded-xl bg-[#05080F] border border-slate-800/80 flex flex-col gap-2"
                 >
-                  <div className="min-w-[130px]">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-medium text-slate-200">{slotMeta.label}</div>
-                    <div className="text-[11px] font-mono text-slate-500">
-                      slot: {slotMeta.slot} · {active ? 'PREMIUM' : 'DEFAULT'}
+                    <div
+                      className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
+                        active
+                          ? 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10'
+                          : 'text-slate-400 border-slate-700 bg-slate-900'
+                      }`}
+                    >
+                      {slotMeta.slot} · {active ? 'PREMIUM' : 'DEFAULT'}
                     </div>
                   </div>
-                  <input
-                    type="text"
-                    value={val}
-                    onChange={(e) => setEmojiDrafts({ ...emojiDrafts, [slotMeta.slot]: e.target.value })}
-                    placeholder="custom_emoji_id"
-                    className="flex-1 min-w-0 min-h-[38px] px-2.5 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void api
-                        .adminUpdateCustomEmoji(slotMeta.slot, val, slotMeta.defaultFallback)
-                        .then((res) => {
-                          setCustomEmojis(res.emojis);
-                          setActionMsg(`Updated custom emoji for "${slotMeta.slot}".`);
-                        })
-                        .catch((err) => setActionMsg(err instanceof Error ? err.message : 'Invalid custom_emoji_id.'));
-                    }}
-                    className="min-h-[38px] px-3 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium"
-                  >
-                    Save
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={val}
+                      onChange={(e) => setEmojiDrafts({ ...emojiDrafts, [slotMeta.slot]: e.target.value })}
+                      placeholder="17–19 digit custom_emoji_id"
+                      className="flex-1 min-w-0 min-h-[40px] px-3 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => {
+                        setEmojiBusy(slotMeta.slot);
+                        setEmojiNotice(null);
+                        void api
+                          .adminUpdateCustomEmoji(slotMeta.slot, val, slotMeta.defaultFallback)
+                          .then((res) => {
+                            setCustomEmojis(res.emojis);
+                            setLastEmojiError(res.lastEmojiError ?? null);
+                            if (res.cleanId) {
+                              setEmojiDrafts((prev) => ({ ...prev, [slotMeta.slot]: res.cleanId! }));
+                            }
+                            setEmojiNotice({
+                              kind: 'ok',
+                              text: res.cleanId
+                                ? `Verified & saved "${slotMeta.slot}" (${res.verifiedEmoji || slotMeta.defaultFallback}${res.setName ? ` · ${res.setName}` : ''}).`
+                                : `Cleared custom emoji for "${slotMeta.slot}".`,
+                            });
+                          })
+                          .catch((err) =>
+                            setEmojiNotice({
+                              kind: 'err',
+                              text: err instanceof Error ? err.message : 'Invalid custom_emoji_id.',
+                            }),
+                          )
+                          .finally(() => setEmojiBusy(null));
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium whitespace-nowrap disabled:opacity-50"
+                    >
+                      {isSaving ? 'Checking...' : 'Save'}
+                    </button>
+                  </div>
                 </div>
               );
             })}

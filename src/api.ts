@@ -280,6 +280,7 @@ export const api = {
     requestJson<{
       ok: true;
       ownerTelegramId: string;
+      lastEmojiError?: string | null;
       slots: Array<{ slot: string; label: string; defaultFallback: string }>;
       emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
     }>('/api/admin/custom-emojis', {}, 'admin'),
@@ -292,9 +293,44 @@ export const api = {
     ),
 
   adminUpdateCustomEmoji: (slot: string, emojiId: string, fallback: string) =>
-    requestJson<{ ok: true; emojis: Record<string, { slot: string; emoji_id: string; fallback: string }> }>(
+    requestJson<{
+      ok: true;
+      cleanId?: string;
+      verifiedEmoji?: string | null;
+      setName?: string | null;
+      lastEmojiError?: string | null;
+      emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
+    }>(
       `/api/admin/custom-emojis/${encodeURIComponent(slot)}`,
       { method: 'PUT', body: JSON.stringify({ emoji_id: emojiId, fallback }) },
+      'admin',
+    ),
+
+  adminImportCustomEmojiPack: (packUrl: string) =>
+    requestJson<{
+      ok: true;
+      packName: string;
+      imported: number;
+      total: number;
+      lastEmojiError?: string | null;
+      emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
+    }>(
+      '/api/admin/custom-emojis/import-pack',
+      { method: 'POST', body: JSON.stringify({ pack_url: packUrl }) },
+      'admin',
+    ),
+
+  adminTestCustomEmoji: (slot?: string) =>
+    requestJson<{
+      ok: boolean;
+      textEmojiOk: boolean;
+      buttonEmojiOk: boolean;
+      message?: string;
+      error?: string;
+      lastEmojiError?: string | null;
+    }>(
+      '/api/admin/custom-emojis/test',
+      { method: 'POST', body: JSON.stringify({ slot }) },
       'admin',
     ),
 

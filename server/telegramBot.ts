@@ -12,6 +12,7 @@ import {
   createPaymentRequest,
   deleteBotCustomEmoji,
   deleteSignalChannel,
+  extractCustomEmojiId,
   FREE_DAILY_LIMITS,
   getBdStartOfDayMs,
   getBotCustomEmojis,
@@ -68,6 +69,7 @@ interface TelegramBotState {
   polling: boolean;
   lastPollOkAt: number | null;
   lastError: string | null;
+  lastEmojiError: string | null;
 }
 
 type TgButtonStyle = 'primary' | 'success' | 'danger';
@@ -168,6 +170,7 @@ const botState: TelegramBotState = {
   polling: false,
   lastPollOkAt: null,
   lastError: null,
+  lastEmojiError: null,
 };
 
 let pollingOffset = 0;
@@ -273,6 +276,26 @@ function stripHtmlToPlain(html: string): string {
     .replace(/&gt;/g, '>');
 }
 
+function findButtonFallbackByEmojiId(emojiId: string): string | null {
+  const customMap = getBotCustomEmojis();
+  for (const entry of Object.values(customMap)) {
+    if (entry.emoji_id === emojiId) {
+      const slotMeta = BOT_EMOJI_SLOTS.find((s) => s.slot === entry.slot);
+      return entry.fallback || slotMeta?.defaultFallback || null;
+    }
+  }
+  return null;
+}
+
+function restoreButtonFallbackText(rec: Record<string, unknown>, emojiId: string): void {
+  const fb = findButtonFallbackByEmojiId(emojiId);
+  if (!fb || typeof rec.text !== 'string') return;
+  const trimmed = rec.text.trim();
+  if (!trimmed.startsWith(fb)) {
+    rec.text = `${fb} ${trimmed}`;
+  }
+}
+
 function stripButtonCustomIcons(replyMarkup?: Record<string, unknown>): Record<string, unknown> | undefined {
   if (!replyMarkup) return undefined;
   const clone = JSON.parse(JSON.stringify(replyMarkup)) as Record<string, unknown>;
@@ -283,7 +306,8 @@ function stripButtonCustomIcons(replyMarkup?: Record<string, unknown>): Record<s
       for (const btn of row) {
         if (btn && typeof btn === 'object') {
           const rec = btn as Record<string, unknown>;
-          if ('icon_custom_emoji_id' in rec) {
+          if (typeof rec.icon_custom_emoji_id === 'string') {
+            restoreButtonFallbackText(rec, rec.icon_custom_emoji_id);
             delete rec.icon_custom_emoji_id;
           }
         }
@@ -305,7 +329,10 @@ function stripButtonStylesAndIcons(replyMarkup?: Record<string, unknown>): Recor
       for (const btn of row) {
         if (btn && typeof btn === 'object') {
           const rec = btn as Record<string, unknown>;
-          if ('icon_custom_emoji_id' in rec) delete rec.icon_custom_emoji_id;
+          if (typeof rec.icon_custom_emoji_id === 'string') {
+            restoreButtonFallbackText(rec, rec.icon_custom_emoji_id);
+            delete rec.icon_custom_emoji_id;
+          }
           if ('style' in rec) delete rec.style;
         }
       }
@@ -449,6 +476,14 @@ function reactTelegramMessage(chatId: number, messageId: number, emoji: string):
   });
 }
 
+function maybeRecordEmojiFailure(htmlText: string, replyMarkup: Record<string, unknown> | undefined, desc?: string): void {
+  if (!desc) return;
+  const hasCustom = htmlText.includes('<tg-emoji') || JSON.stringify(replyMarkup ?? {}).includes('icon_custom_emoji_id');
+  if (hasCustom && /emoji|document|icon|style|right|premium|fragment/i.test(desc)) {
+    botState.lastEmojiError = desc;
+  }
+}
+
 async function sendOrEditMessage(
   chatId: number,
   htmlText: string,
@@ -456,6 +491,8 @@ async function sendOrEditMessage(
   editMessageId?: number,
   messageEffectId?: string,
 ): Promise<{ message_id?: number } | null> {
+  const hasCustom = htmlText.includes('<tg-emoji') || JSON.stringify(replyMarkup ?? {}).includes('icon_custom_emoji_id');
+
   if (editMessageId) {
     const editRes = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
       chat_id: chatId,
@@ -465,12 +502,39 @@ async function sendOrEditMessage(
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
     if (editRes.ok) {
+      if (hasCustom) botState.lastEmojiError = null;
       return editRes.result ?? { message_id: editMessageId };
     }
     if (editRes.description && editRes.description.toLowerCase().includes('message is not modified')) {
       return { message_id: editMessageId };
     }
-    // Tier 2 edit: strip custom emoji tags/icons
+    maybeRecordEmojiFailure(htmlText, replyMarkup, editRes.description);
+
+    // Tier 2A edit: keep <tg-emoji> in text, strip button custom icons only
+    const textEmojiEdit = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text: htmlText,
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: stripButtonCustomIcons(replyMarkup) } : {}),
+    });
+    if (textEmojiEdit.ok) {
+      return textEmojiEdit.result ?? { message_id: editMessageId };
+    }
+
+    // Tier 2B edit: strip <tg-emoji> in text, keep button custom icons
+    const btnEmojiEdit = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text: stripTgEmojiTags(htmlText),
+      parse_mode: 'HTML',
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    if (btnEmojiEdit.ok) {
+      return btnEmojiEdit.result ?? { message_id: editMessageId };
+    }
+
+    // Tier 3 edit: strip both custom emoji tags & button icons
     const safeEdit = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
       chat_id: chatId,
       message_id: editMessageId,
@@ -484,7 +548,7 @@ async function sendOrEditMessage(
     if (safeEdit.description && safeEdit.description.toLowerCase().includes('message is not modified')) {
       return { message_id: editMessageId };
     }
-    // Tier 3 edit: strip button style & custom icons
+    // Tier 4 edit: strip button style & custom icons
     const plainBtnEdit = await callTelegramApiRaw<{ message_id?: number }>('editMessageText', {
       chat_id: chatId,
       message_id: editMessageId,
@@ -505,9 +569,31 @@ async function sendOrEditMessage(
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     ...(messageEffectId ? { message_effect_id: messageEffectId } : {}),
   });
-  if (sendRes.ok) return sendRes.result;
+  if (sendRes.ok) {
+    if (hasCustom) botState.lastEmojiError = null;
+    return sendRes.result;
+  }
+  maybeRecordEmojiFailure(htmlText, replyMarkup, sendRes.description);
 
-  // Tier 2 send: strip custom emoji tags/icons & message_effect_id
+  // Tier 2A send: keep <tg-emoji> in text, strip button custom icons
+  const textOnlyRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: htmlText,
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: stripButtonCustomIcons(replyMarkup) } : {}),
+  });
+  if (textOnlyRes.ok) return textOnlyRes.result;
+
+  // Tier 2B send: strip <tg-emoji> in text, keep button custom icons
+  const btnOnlyRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
+    chat_id: chatId,
+    text: stripTgEmojiTags(htmlText),
+    parse_mode: 'HTML',
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+  if (btnOnlyRes.ok) return btnOnlyRes.result;
+
+  // Tier 3 send: strip custom emoji tags/icons & message_effect_id
   const retryRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
     chat_id: chatId,
     text: stripTgEmojiTags(htmlText),
@@ -516,7 +602,7 @@ async function sendOrEditMessage(
   });
   if (retryRes.ok) return retryRes.result;
 
-  // Tier 3 send: strip button style & custom icons (keeps HTML)
+  // Tier 4 send: strip button style & custom icons (keeps HTML)
   const safeStyledRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
     chat_id: chatId,
     text: stripTgEmojiTags(htmlText),
@@ -525,7 +611,7 @@ async function sendOrEditMessage(
   });
   if (safeStyledRes.ok) return safeStyledRes.result;
 
-  // Tier 4 send: plain text fallback
+  // Tier 5 send: plain text fallback
   const plainRes = await callTelegramApiRaw<{ message_id?: number }>('sendMessage', {
     chat_id: chatId,
     text: stripHtmlToPlain(htmlText),
@@ -586,6 +672,7 @@ async function sendTelegramPhotoPng(
       };
       if (!json.ok) {
         console.error(`[TelegramBot API] sendPhoto failed (${json.error_code ?? res.status}): ${json.description || 'Unknown'}`);
+        maybeRecordEmojiFailure(captionText, markup, json.description);
       }
       return {
         ok: Boolean(json.ok),
@@ -606,6 +693,12 @@ async function sendTelegramPhotoPng(
     const withoutEffect = await attemptSend(false, true, htmlCaption, replyMarkup);
     if (withoutEffect.ok) return withoutEffect;
   }
+
+  const textEmojiOnly = await attemptSend(false, true, htmlCaption, stripButtonCustomIcons(replyMarkup));
+  if (textEmojiOnly.ok) return textEmojiOnly;
+
+  const btnEmojiOnly = await attemptSend(false, true, stripTgEmojiTags(htmlCaption), replyMarkup);
+  if (btnEmojiOnly.ok) return btnEmojiOnly;
 
   const withoutCustom = await attemptSend(false, true, stripTgEmojiTags(htmlCaption), stripButtonCustomIcons(replyMarkup));
   if (withoutCustom.ok) return withoutCustom;
@@ -3550,6 +3643,160 @@ async function importCustomEmojiPack(packShortName: string): Promise<{ imported:
   }
 
   return { imported, total: customStickers.length };
+}
+
+export async function verifyTelegramCustomEmoji(rawId: string): Promise<{
+  valid: boolean;
+  cleanId: string | null;
+  emoji?: string;
+  setName?: string | null;
+  error?: string;
+}> {
+  const cleanId = extractCustomEmojiId(rawId);
+  if (!cleanId) {
+    return { valid: false, cleanId: null, error: 'Invalid custom_emoji_id format (expected 10–25 digits).' };
+  }
+  if (!getBotToken()) {
+    return { valid: true, cleanId };
+  }
+  const res = await callTelegramApiRaw<Array<{ custom_emoji_id?: string; emoji?: string; set_name?: string }>>(
+    'getCustomEmojiStickers',
+    { custom_emoji_ids: [cleanId] },
+  );
+  if (!res.ok) {
+    return {
+      valid: false,
+      cleanId,
+      error: res.description || 'Telegram could not verify this custom_emoji_id.',
+    };
+  }
+  if (!Array.isArray(res.result) || res.result.length === 0) {
+    return {
+      valid: false,
+      cleanId,
+      error: `No Telegram custom emoji exists with ID ${cleanId}. Copy the 17–19 digit custom_emoji_id or send the emoji directly in chat to @${botState.botUsername || 'bot'}.`,
+    };
+  }
+  return {
+    valid: true,
+    cleanId,
+    emoji: res.result[0]?.emoji || '✨',
+    setName: res.result[0]?.set_name ?? null,
+  };
+}
+
+export async function importCustomEmojiPackFromInput(input: string): Promise<{
+  packName: string;
+  imported: number;
+  total: number;
+  emojis: Record<string, BotCustomEmojiRow>;
+}> {
+  const trimmed = input.trim();
+  const match = trimmed.match(/(?:t\.me\/addemoji\/)?([A-Za-z0-9_]{3,64})/i);
+  if (!match) {
+    throw new Error('Provide a valid pack name or t.me/addemoji/PackName link.');
+  }
+  const packName = match[1];
+  const res = await importCustomEmojiPack(packName);
+  return {
+    packName,
+    ...res,
+    emojis: getBotCustomEmojis(),
+  };
+}
+
+export async function testCustomEmojiInTelegram(slot?: string): Promise<{
+  ok: boolean;
+  textEmojiOk: boolean;
+  buttonEmojiOk: boolean;
+  message?: string;
+  error?: string;
+}> {
+  if (!getBotToken()) {
+    return { ok: false, textEmojiOk: false, buttonEmojiOk: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+  const owners = getBotOwnerIds();
+  const targetOwnerId = owners[0];
+  if (!targetOwnerId) {
+    return {
+      ok: false,
+      textEmojiOk: false,
+      buttonEmojiOk: false,
+      error: 'Set your Bot Owner Telegram ID first so the bot knows which chat to test in.',
+    };
+  }
+  const emojis = getBotCustomEmojis();
+  const entry = (slot && emojis[slot]) || Object.values(emojis)[0];
+  if (!entry) {
+    return {
+      ok: false,
+      textEmojiOk: false,
+      buttonEmojiOk: false,
+      error: 'Save at least one custom_emoji_id first before testing.',
+    };
+  }
+  const chatId = Number(targetOwnerId);
+  const slotMeta = BOT_EMOJI_SLOTS.find((s) => s.slot === entry.slot);
+  const label = slotMeta ? slotMeta.label.replace(/^[^\w\s]+\s*/, '').trim() || entry.slot : entry.slot;
+  const textHtml = `🧪 <b>Premium Emoji Test (<code>${escapeHtml(entry.slot)}</code>):</b> <tg-emoji emoji-id="${entry.emoji_id}">${escapeHtml(entry.fallback)}</tg-emoji>`;
+  const markup = {
+    inline_keyboard: [
+      [
+        {
+          text: label,
+          callback_data: 'TOOL:MENU',
+          icon_custom_emoji_id: entry.emoji_id,
+          style: 'success',
+        },
+      ],
+    ],
+  };
+
+  const fullRes = await callTelegramApiRaw('sendMessage', {
+    chat_id: chatId,
+    text: textHtml,
+    parse_mode: 'HTML',
+    reply_markup: markup,
+  });
+  if (fullRes.ok) {
+    botState.lastEmojiError = null;
+    return {
+      ok: true,
+      textEmojiOk: true,
+      buttonEmojiOk: true,
+      message: `Live test sent to TG ID ${targetOwnerId}! Both <tg-emoji> and button icon rendered.`,
+    };
+  }
+
+  // Probe text <tg-emoji> vs button icon separately to pinpoint Telegram restriction
+  const textOnlyRes = await callTelegramApiRaw('sendMessage', {
+    chat_id: chatId,
+    text: textHtml,
+    parse_mode: 'HTML',
+  });
+  const btnOnlyRes = await callTelegramApiRaw('sendMessage', {
+    chat_id: chatId,
+    text: `🧪 Button Icon Test (${escapeHtml(entry.slot)}):`,
+    reply_markup: markup,
+  });
+
+  const rawErr = fullRes.description || btnOnlyRes.description || textOnlyRes.description || 'Telegram rejected custom emoji';
+  const needsPremiumHint = /emoji|document|right|premium|fragment|icon/i.test(rawErr)
+    ? ' — Note: Telegram only allows bots to display Premium Emojis if the @BotFather creator account has active Telegram Premium OR the bot owns a Fragment collectible username.'
+    : '';
+  botState.lastEmojiError = `${rawErr}${needsPremiumHint}`;
+
+  return {
+    ok: Boolean(textOnlyRes.ok || btnOnlyRes.ok),
+    textEmojiOk: Boolean(textOnlyRes.ok),
+    buttonEmojiOk: Boolean(btnOnlyRes.ok),
+    message: textOnlyRes.ok
+      ? `Text <tg-emoji> works, but button icon failed (${btnOnlyRes.description || rawErr}).`
+      : btnOnlyRes.ok
+        ? `Button icon works, but inline <tg-emoji> failed (${textOnlyRes.description || rawErr}).`
+        : undefined,
+    error: botState.lastEmojiError,
+  };
 }
 
 async function handleOwnerCustomEmojiMessage(

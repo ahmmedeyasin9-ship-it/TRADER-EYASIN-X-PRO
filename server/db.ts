@@ -1062,11 +1062,21 @@ export function getBotCustomEmojis(): Record<string, BotCustomEmojiRow> {
   return map;
 }
 
+export function extractCustomEmojiId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d{10,25}$/.test(trimmed)) return trimmed;
+  const attrMatch = trimmed.match(/(?:emoji-id|id)\s*=\s*["']?(\d{10,25})["']?/i);
+  if (attrMatch) return attrMatch[1];
+  const anyDigits = trimmed.match(/(\d{10,25})/);
+  return anyDigits ? anyDigits[1] : null;
+}
+
 export function setBotCustomEmoji(slot: string, emojiId: string, fallback: string): void {
-  const cleanId = emojiId.trim();
+  const cleanId = extractCustomEmojiId(emojiId);
   const cleanFallback = (fallback || '✨').trim().slice(0, 8);
-  if (!/^\d{10,25}$/.test(cleanId)) {
-    throw new Error('Invalid Telegram custom_emoji_id format');
+  if (!cleanId) {
+    throw new Error('Invalid Telegram custom_emoji_id format (expected 10–25 digits)');
   }
   db.prepare(`
     INSERT INTO bot_custom_emojis (slot, emoji_id, fallback, updated_at)

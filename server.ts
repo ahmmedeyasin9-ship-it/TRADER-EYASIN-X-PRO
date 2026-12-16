@@ -16,6 +16,7 @@ import {
   createPaymentRequest,
   deleteBotCustomEmoji,
   deleteSignalChannel,
+  extractCustomEmojiId,
   FREE_DAILY_LIMITS,
   getBotCustomEmojis,
   getBotSetting,
@@ -72,11 +73,14 @@ import {
   getTelegramBotStatus,
   getTelegramWebhookSecret,
   handleTelegramUpdate,
+  importCustomEmojiPackFromInput,
   initTelegramBot,
   isBotOwner,
   setBotOwnerId,
   startChannelSession,
+  testCustomEmojiInTelegram,
   triggerImmediateChannelSignal,
+  verifyTelegramCustomEmoji,
 } from './server/telegramBot.ts';
 import { verifySignalsForUser } from './server/verifier.ts';
 
@@ -1424,6 +1428,7 @@ async function createServer() {
     res.json({
       ok: true,
       ownerTelegramId: getBotOwnerId() || '',
+      lastEmojiError: getTelegramBotStatus().lastEmojiError,
       slots: BOT_EMOJI_SLOTS,
       emojis: getBotCustomEmojis(),
     });
@@ -1439,21 +1444,73 @@ async function createServer() {
     res.json({ ok: true, ownerTelegramId: tgId });
   });
 
-  app.put('/api/admin/custom-emojis/:slot', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/custom-emojis/:slot', requireAdminAuth, async (req, res) => {
     try {
       const { slot } = req.params;
       if (!BOT_EMOJI_SLOTS.some((s) => s.slot === slot)) {
         res.status(400).json({ ok: false, error: 'Unknown emoji slot.' });
         return;
       }
-      const emojiId = typeof req.body?.emoji_id === 'string' ? req.body.emoji_id.trim() : '';
+      const rawEmojiId = typeof req.body?.emoji_id === 'string' ? req.body.emoji_id.trim() : '';
       const fallback = typeof req.body?.fallback === 'string' ? req.body.fallback.trim() : '✨';
-      if (!emojiId) {
+      if (!rawEmojiId) {
         deleteBotCustomEmoji(slot);
-      } else {
-        setBotCustomEmoji(slot, emojiId, fallback || '✨');
+        res.json({ ok: true, emojis: getBotCustomEmojis(), lastEmojiError: getTelegramBotStatus().lastEmojiError });
+        return;
       }
-      res.json({ ok: true, emojis: getBotCustomEmojis() });
+      const cleanId = extractCustomEmojiId(rawEmojiId);
+      if (!cleanId) {
+        res.status(400).json({
+          ok: false,
+          error: 'Invalid custom_emoji_id. Paste the 17–19 digit ID or <tg-emoji emoji-id="..."> tag.',
+        });
+        return;
+      }
+      const verified = await verifyTelegramCustomEmoji(cleanId);
+      if (!verified.valid) {
+        res.status(400).json({
+          ok: false,
+          error: verified.error || 'Telegram could not find this custom_emoji_id.',
+        });
+        return;
+      }
+      const resolvedFallback = verified.emoji || fallback || '✨';
+      setBotCustomEmoji(slot, cleanId, resolvedFallback);
+      res.json({
+        ok: true,
+        cleanId,
+        verifiedEmoji: verified.emoji ?? null,
+        setName: verified.setName ?? null,
+        lastEmojiError: getTelegramBotStatus().lastEmojiError,
+        emojis: getBotCustomEmojis(),
+      });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/custom-emojis/import-pack', requireAdminAuth, async (req, res) => {
+    try {
+      const packInput = typeof req.body?.pack_url === 'string' ? req.body.pack_url.trim() : '';
+      if (!packInput) {
+        res.status(400).json({ ok: false, error: 'Enter a pack name or t.me/addemoji/PackName link.' });
+        return;
+      }
+      const result = await importCustomEmojiPackFromInput(packInput);
+      res.json({ ok: true, ...result, lastEmojiError: getTelegramBotStatus().lastEmojiError });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/custom-emojis/test', requireAdminAuth, async (req, res) => {
+    try {
+      const slot = typeof req.body?.slot === 'string' ? req.body.slot.trim() : undefined;
+      const result = await testCustomEmojiInTelegram(slot);
+      res.json({
+        ...result,
+        lastEmojiError: getTelegramBotStatus().lastEmojiError,
+      });
     } catch (err) {
       handleApiError(res, err);
     }
@@ -1461,7 +1518,7 @@ async function createServer() {
 
   app.post('/api/admin/custom-emojis/reset', requireAdminAuth, (_req, res) => {
     resetBotCustomEmojis();
-    res.json({ ok: true, emojis: getBotCustomEmojis() });
+    res.json({ ok: true, emojis: getBotCustomEmojis(), lastEmojiError: null });
   });
 
   // Admin Channel Auto Signal Routes
