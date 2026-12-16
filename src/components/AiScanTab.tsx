@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { AiChartScanResult, DailySignalQuota, LocalChartPixelMetrics, MarketInfo } from '../types';
+import { ChartScanOverlay } from './ChartScanOverlay';
 
 interface Props {
   quota: DailySignalQuota | null;
@@ -231,14 +232,17 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
     setErrorMsg(null);
     try {
       const localMetrics = await extractChartPixelMetrics(previewUrl);
-      const res = await api.runAiScan({
-        imageBase64: previewUrl,
-        mimeType,
-        engineMode,
-        optionalSymbol: optionalSymbol || undefined,
-        optionalTfSec: 60,
-        localMetrics,
-      });
+      const [res] = await Promise.all([
+        api.runAiScan({
+          imageBase64: previewUrl,
+          mimeType,
+          engineMode,
+          optionalSymbol: optionalSymbol || undefined,
+          optionalTfSec: 60,
+          localMetrics,
+        }),
+        new Promise((r) => setTimeout(r, 1250)),
+      ]);
       setResult(res.analysis);
       onScanComplete();
     } catch (err) {
@@ -391,6 +395,7 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
           <div className="space-y-3">
             <div className="relative rounded-2xl overflow-hidden border border-slate-800 bg-[#070D19]">
               <img src={previewUrl} alt="Chart screenshot preview" className="w-full max-h-[280px] object-contain" />
+              <ChartScanOverlay active={scanning} label="Scanning Chart Setup" />
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <button

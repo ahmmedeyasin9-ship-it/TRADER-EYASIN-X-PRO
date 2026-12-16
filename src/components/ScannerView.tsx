@@ -373,6 +373,7 @@ export function ScannerView({
               supportLevel={selected.indicators.supportLevel}
               resistanceLevel={selected.indicators.resistanceLevel}
               direction={selected.direction}
+              analysing={scanning}
             />
           )}
 
@@ -480,6 +481,7 @@ export function ScannerView({
                     supportLevel={selected.indicators.supportLevel}
                     resistanceLevel={selected.indicators.resistanceLevel}
                     direction={selected.direction}
+                    analysing={scanning}
                   />
                 )}
                 {scanResult.screenshotSvg && (

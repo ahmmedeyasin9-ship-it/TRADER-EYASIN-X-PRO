@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CandlePoint } from '../types';
+import { ChartScanOverlay } from './ChartScanOverlay';
 
 interface Props {
   candles: CandlePoint[];
@@ -302,14 +303,7 @@ export function CandlestickCanvas({
         </div>
       )}
 
-      {analysing && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
-          <div className="inline-flex items-center gap-2 rounded-full border border-blue-500/40 bg-[#0A1326]/95 px-3.5 py-1 text-[11px] font-semibold tracking-wider text-blue-300 shadow-lg">
-            <span className="w-2 h-2 rounded-full bg-blue-400 animate-ping" />
-            <span>ANALYSING MARKET</span>
-          </div>
-        </div>
-      )}
+      <ChartScanOverlay active={analysing} label="Scanning 60 Strategies" />
     </div>
   );
 }

@@ -60,6 +60,7 @@ import {
   runDeepMultiPassAnalysis,
   type MarketAnalysisDiagnostics,
 } from './analyzer.ts';
+import { getEconomicCalendar, getLiveNewsDirectionReport } from './newsService.ts';
 import { generateTradeResultScreenshotSvg, renderScreenshotPng } from './screenshot.ts';
 import { verifyAllPendingSignals, verifySignalsForUser } from './verifier.ts';
 
@@ -793,6 +794,9 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
       makeBtn('payout', 'Live Payouts', '💰', 'TOOL:PAYOUTS', 'primary', map),
     ],
     [
+      makeBtn('volatility', 'News Direction', '📰', 'TOOL:NEWS', 'primary', map),
+    ],
+    [
       makeBtn(
         'crown',
         isBn ? 'আনলিমিটেড প্রো প্ল্যান নিন' : 'Upgrade Unlimited Pro',
@@ -1426,6 +1430,13 @@ function buildSignalCaption(params: {
   const divNote = best.indicators.rsiDivergence !== 'NONE' ? ` (${best.indicators.rsiDivergence} Div)` : '';
   const consensusNote = `${best.indicators.agreedStrategies}/${best.indicators.totalStrategies} Strategies (${best.indicators.consensusPct}%)`;
   const analysisNote = `${consensusNote} · ${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)}${divNote} · MTF ${best.indicators.mtfTrend}${best.indicators.mtfConfirmed ? ' (Real HTF)' : ''} · CHOP ${best.indicators.choppinessIndex} · ${best.indicators.srContext}${fibNote}`;
+  const newsEmoji =
+    best.indicators.fundamentalBias === 'BULLISH'
+      ? '🟢'
+      : best.indicators.fundamentalBias === 'BEARISH'
+        ? '🔴'
+        : '📰';
+  const newsLine = `${newsEmoji} <b>News Direction:</b> <code>${escapeHtml(best.indicators.fundamentalNote)}</code>`;
   const modeLabel = mode === 'FUTURE' ? 'FUTURE SIGNAL' : mode === 'MANUAL' ? 'MANUAL SIGNAL' : 'AUTO #1 SIGNAL';
 
   return [
@@ -1439,6 +1450,7 @@ function buildSignalCaption(params: {
     `⏳ <b>Timeframe:</b> <code>${escapeHtml(tfText)}</code>`,
     `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
     `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
+    newsLine,
     '',
     `<blockquote>🧠 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
     quotaLine,
@@ -1633,10 +1645,12 @@ async function runBotScanner(
     const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
     let analyses: MarketAnalysisDiagnostics[] = [];
     if (mode === 'FUTURE') {
+      const futureTargetMs = Date.now() + tfSec * 1000;
       const [baseMap, htfMap, updatedStatusId] = await Promise.all([
         fetchMultiCandles(symbols, tfSec, 150),
         fetchMultiCandles(symbols, higherTf, 70),
         animateTouchFrame(chatId, statusMsgId, frame2),
+        getEconomicCalendar(false).catch(() => null),
       ]);
       statusMsgId = updatedStatusId ?? statusMsgId;
       for (const m of target) {
@@ -1653,6 +1667,7 @@ async function runBotScanner(
             config,
             higherTfCandles: htf?.candles,
             cooldownLossAtMs: recentLossMap.get(m.symbol),
+            targetTimestampMs: futureTargetMs,
           }),
         );
       }
@@ -2337,6 +2352,71 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
     return;
   }
 
+  if (tool === 'NEWS') {
+    const activeEditId = await animateTouchFrame(
+      chatId,
+      editMessageId,
+      lang === 'bn'
+        ? '📰 <b>লাইভ ইকোনমিক নিউজ ও মার্কেট ডিরেকশন অ্যানালাইসিস হচ্ছে...</b>\n<code>[██████░░░░] 65%</code>'
+        : '📰 <b>Analyzing Live Economic News & Currency Direction...</b>\n<code>[██████░░░░] 65%</code>',
+    );
+    const report = await getLiveNewsDirectionReport(true);
+    const sections: string[] = [
+      `<blockquote><b>📰 LIVE NEWS DIRECTION & MACRO OUTLOOK</b>`,
+      lang === 'bn'
+        ? `<i>ফরেক্স ইকোনমিক ডেটা (Actual vs Forecast) বিশ্লেষণ করে পেয়ারের দিকনির্দেশনা ও হাই-ইমপ্যাক্ট ব্ল্যাকআউট সতর্কতা</i></blockquote>`
+        : `<i>Real-time Actual vs Forecast economic prints · Currency strength & pair direction</i></blockquote>`,
+      '',
+    ];
+
+    if (report.pairDirections.length > 0) {
+      sections.push(`<b>🎯 ${lang === 'bn' ? 'নিউজ অনুযায়ী পেয়ার ডিরেকশন:' : 'News-Driven Pair Directions:'}</b>`);
+      for (const p of report.pairDirections.slice(0, 6)) {
+        const arrow = p.direction === 'CALL' ? '🟢 CALL ▲' : '🔴 PUT ▼';
+        sections.push(`• <b>${escapeHtml(p.symbol)}</b> → <b>${arrow}</b> (<code>${p.conviction}%</code>)\n   <i>${escapeHtml(p.summary)}</i>`);
+      }
+      sections.push('');
+    } else {
+      sections.push(
+        lang === 'bn'
+          ? '<i>ℹ️ সাম্প্রতিক ২৪ ঘণ্টায় কোনো বড় ডেটা রিলিজ না থাকায় পেয়ারগুলো টেকনিক্যাল স্ট্রাকচারে চলছে।</i>\n'
+          : '<i>ℹ️ No strong macro divergence in the last 16h — pairs are following technical price action.</i>\n',
+      );
+    }
+
+    if (report.currencyScores.length > 0) {
+      sections.push(`<b>💱 ${lang === 'bn' ? 'কারেন্সি শক্তি:' : 'Currency Strength:'}</b>`);
+      sections.push(
+        report.currencyScores
+          .slice(0, 5)
+          .map((c) => `${c.flag} <b>${c.currency}</b>: <code>${c.bias}</code>`)
+          .join(' · '),
+      );
+      sections.push('');
+    }
+
+    if (report.upcomingHighImpact.length > 0) {
+      sections.push(`<b>⚠️ ${lang === 'bn' ? 'আসন্ন হাই-ইমপ্যাক্ট নিউজ (ট্রেড সতর্কতা ±25m):' : 'Upcoming High-Impact News (±25m Blackout):'}</b>`);
+      for (const ev of report.upcomingHighImpact.slice(0, 4)) {
+        const when = ev.minutesAway > 0 ? `in ${ev.minutesAway}m` : `${Math.abs(ev.minutesAway)}m ago`;
+        sections.push(`• ${ev.flag} <b>${escapeHtml(ev.currency)}</b> · ${escapeHtml(ev.title)} — <code>${escapeHtml(ev.timeLabel)}</code> (<code>${when}</code>)`);
+      }
+    }
+
+    const newsMiniUrl = getMiniAppTabUrl('NEWS');
+    const newsKeyboard: TgInlineBtn[][] = [
+      ...(newsMiniUrl
+        ? [[{ text: '📰 Open Full News Calendar', web_app: { url: newsMiniUrl }, style: 'primary' as const }]]
+        : []),
+      [
+        makeBtn('volatility', lang === 'bn' ? 'রিফ্রেশ নিউজ' : 'Refresh News', '🔄', 'TOOL:NEWS', 'success', map),
+        makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map),
+      ],
+    ];
+    await sendOrEditMessage(chatId, sections.join('\n'), { inline_keyboard: newsKeyboard }, activeEditId);
+    return;
+  }
+
   if (tool === 'PAIR') {
     await handlePairInsight(chatId, user, undefined, editMessageId);
     return;
@@ -2656,15 +2736,16 @@ async function sendAdminScannerConfig(chatId: number, user: UserRow, editMessage
     `💰 <b>Min Payout:</b> <code>${cfg.min_payout}%</code> · <b>MTG 1:</b> <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code>`,
     `🛡️ <b>OTC Strict Algo:</b> <code>${cfg.otc_strict_mode ? 'ON' : 'OFF'}</code> · <b>Loss Cooldown:</b> <code>${cfg.loss_cooldown_min}m</code></blockquote>`,
     '',
+    '💡 <i>Tip: Score 85 ★ + OTC Strict ON + 80% Payout = Max Sure-Shot Accuracy.</i>',
     '👇 <i>Tap any setting below to update live:</i>',
   ].join('\n');
 
   const rows: TgInlineBtn[][] = [
     [
-      { text: cfg.min_score === 68 ? '✓ Score 68' : 'Score 68', callback_data: 'ADMIN:CFG_SET:min_score:68', style: cfg.min_score === 68 ? 'success' : 'primary' },
       { text: cfg.min_score === 72 ? '✓ Score 72' : 'Score 72', callback_data: 'ADMIN:CFG_SET:min_score:72', style: cfg.min_score === 72 ? 'success' : 'primary' },
       { text: cfg.min_score === 76 ? '✓ Score 76' : 'Score 76', callback_data: 'ADMIN:CFG_SET:min_score:76', style: cfg.min_score === 76 ? 'success' : 'primary' },
       { text: cfg.min_score === 80 ? '✓ Score 80' : 'Score 80', callback_data: 'ADMIN:CFG_SET:min_score:80', style: cfg.min_score === 80 ? 'success' : 'primary' },
+      { text: cfg.min_score === 85 ? '✓ 85 ★ Sure' : '85 ★ Sure', callback_data: 'ADMIN:CFG_SET:min_score:85', style: cfg.min_score === 85 ? 'success' : 'primary' },
     ],
     [
       { text: cfg.min_payout === 50 ? '✓ 50%' : '50%', callback_data: 'ADMIN:CFG_SET:min_payout:50', style: cfg.min_payout === 50 ? 'success' : 'primary' },
@@ -2765,6 +2846,7 @@ function buildChannelSignalCaption(
     `⏳ <b>Timeframe:</b> <code>${escapeHtml(best.timeframeLabel.toUpperCase())}</code>`,
     `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
     `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
+    `📰 <b>News Direction:</b> <code>${escapeHtml(best.indicators.fundamentalNote)}</code>`,
     '',
     `<blockquote>🧠 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
     `${crownIcon} <b>Channel Broadcast:</b> <code>AUTO 24/7</code>`,
@@ -3902,6 +3984,7 @@ function getCallbackTouchToast(data: string): string | undefined {
   if (data === 'TOOL:LIVE') return '🌐 Select market type';
   if (data === 'TOOL:AUTO') return '⚡ Launching Auto #1 Scanner...';
   if (data === 'TOOL:FUTURE') return '🔮 Launching Future AI...';
+  if (data === 'TOOL:NEWS') return '📰 Checking Live Economic News...';
   if (data === 'TOOL:ADMIN' || data === 'ADMIN:HOME') return '🛡 Admin Panel';
   if (data === 'TOOL:EMOJIS') return '✨ Opening Premium Emoji Studio...';
   if (data.startsWith('SCAN_AUTO:')) return '⚡ Scanning #1 setup...';
@@ -4811,6 +4894,9 @@ export async function initTelegramBot(): Promise<void> {
       { command: 'plans', description: 'View Weekly ($7) and Monthly ($15) plans' },
     ],
   });
+
+  // Pre-warm live ForexFactory Economic Calendar before first signal
+  void getEconomicCalendar(false).catch(() => null);
 
   // Owner chat-scoped commands (visible ONLY in the Owner's chat)
   await syncOwnerTelegramCommands();

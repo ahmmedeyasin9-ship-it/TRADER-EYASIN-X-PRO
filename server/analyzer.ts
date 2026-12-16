@@ -1,6 +1,6 @@
 import type { NxeCandle, NxeMarket } from './nxeClient.ts';
 import type { ScannerConfigRow, SignalCategory, SignalDirection } from './db.ts';
-import { getFundamentalAssessment, warmEconomicCalendarCache } from './newsService.ts';
+import { getEconomicCalendar, getFundamentalAssessment, warmEconomicCalendarCache } from './newsService.ts';
 import { generateMarketScreenshotSvg } from './screenshot.ts';
 
 export interface StrategyFactor {
@@ -1839,8 +1839,19 @@ export function analyzeMarketCandles(params: {
   config: ScannerConfigRow;
   higherTfCandles?: NxeCandle[];
   cooldownLossAtMs?: number;
+  targetTimestampMs?: number;
 }): MarketAnalysisDiagnostics {
-  const { market, candles, precision, currentPrice, tfSec, config, higherTfCandles, cooldownLossAtMs } = params;
+  const {
+    market,
+    candles,
+    precision,
+    currentPrice,
+    tfSec,
+    config,
+    higherTfCandles,
+    cooldownLossAtMs,
+    targetTimestampMs,
+  } = params;
   const tfLabel = formatTimeframeLabel(tfSec);
   const nowSec = Math.floor(Date.now() / 1000);
 
@@ -2032,16 +2043,24 @@ export function analyzeMarketCandles(params: {
   // 9. Volume + Psychology + Fundamental
   const volProxy = analyzeVolumeProxy(candles);
   const psych = analyzePsychology(candles, price, precision, rsi14, atr14);
-  const fundamental = getFundamentalAssessment(market.symbol, market.marketType);
+  const fundamental = getFundamentalAssessment(market.symbol, market.marketType, targetTimestampMs);
+  const realNewsBoostBull =
+    market.marketType === 'REAL' && fundamental.bias === 'BULLISH' && fundamental.conviction >= 45
+      ? Math.min(6, Math.round(fundamental.conviction / 15))
+      : 0;
+  const realNewsBoostBear =
+    market.marketType === 'REAL' && fundamental.bias === 'BEARISH' && fundamental.conviction >= 45
+      ? Math.min(6, Math.round(fundamental.conviction / 15))
+      : 0;
 
   const volPsychFundBull = Math.max(
     0,
-    Math.min(15, volProxy.bullPoints + Math.round(fundamental.bullPoints / 2) + psych.bullBoost - psych.bullPenalty) +
+    Math.min(18, volProxy.bullPoints + Math.round(fundamental.bullPoints * 0.75) + realNewsBoostBull + psych.bullBoost - psych.bullPenalty) +
       Math.round(volBaseScore * 0.65),
   );
   const volPsychFundBear = Math.max(
     0,
-    Math.min(15, volProxy.bearPoints + Math.round(fundamental.bearPoints / 2) + psych.bearBoost - psych.bearPenalty) +
+    Math.min(18, volProxy.bearPoints + Math.round(fundamental.bearPoints * 0.75) + realNewsBoostBear + psych.bearBoost - psych.bearPenalty) +
       Math.round(volBaseScore * 0.65),
   );
 
@@ -2195,7 +2214,7 @@ export function analyzeMarketCandles(params: {
     patternBull +
     momBull +
     srTotalBull +
-    Math.min(15, volPsychFundBull) +
+    Math.min(18, volPsychFundBull) +
     instBull +
     oscQuantBull +
     bullAlignmentBonus +
@@ -2207,7 +2226,7 @@ export function analyzeMarketCandles(params: {
     patternBear +
     momBear +
     srTotalBear +
-    Math.min(15, volPsychFundBear) +
+    Math.min(18, volPsychFundBear) +
     instBear +
     oscQuantBear +
     bearAlignmentBonus +
@@ -2248,7 +2267,11 @@ export function analyzeMarketCandles(params: {
           : fundamental.bias === 'BEARISH'
             ? 'PUT'
             : 'NEUTRAL',
-      strength: fundamental.highImpactWindow ? 15 : fundamental.bias === 'NEUTRAL' ? 50 : 80,
+      strength: fundamental.highImpactWindow
+        ? 15
+        : fundamental.bias === 'NEUTRAL'
+          ? 50
+          : Math.min(95, 65 + Math.round(fundamental.conviction * 0.3)),
       summary: fundamental.summary,
     },
     {
@@ -2422,6 +2445,14 @@ export function analyzeMarketCandles(params: {
   }
   if (fundamental.highImpactWindow) {
     rejectionReasons.push(`High-impact news blackout: ${fundamental.summary}`);
+  } else if (
+    market.marketType === 'REAL' &&
+    fundamental.conviction >= 65 &&
+    ((preliminaryDir === 'CALL' && fundamental.bias === 'BEARISH') ||
+      (preliminaryDir === 'PUT' && fundamental.bias === 'BULLISH')) &&
+    bestScore < 90
+  ) {
+    rejectionReasons.push(`Counter-news conflict: ${fundamental.summary}`);
   }
   if (market.payout < config.min_payout) {
     rejectionReasons.push(`Payout ${market.payout}% below ${config.min_payout}% minimum`);
@@ -2480,6 +2511,9 @@ export function analyzeMarketCandles(params: {
     supportingEvidence.push(
       `Sniper, SMC & Backtest: ${sniperRes.summary} · ${smcRes.summary} · Audit: ${selfAudit.factor.summary}`,
     );
+    if (fundamental.bias !== 'NEUTRAL' || fundamental.highImpactWindow) {
+      supportingEvidence.push(`Macro News Direction: ${fundamental.summary}`);
+    }
   }
 
   return {
@@ -2576,6 +2610,7 @@ export async function runDeepMultiPassAnalysis(params: {
   recentLossMap?: Map<string, number>;
   candleLimit?: number;
   htfShortlistCount?: number;
+  targetTimestampMs?: number;
 }): Promise<MarketAnalysisDiagnostics[]> {
   const {
     markets,
@@ -2585,11 +2620,15 @@ export async function runDeepMultiPassAnalysis(params: {
     recentLossMap = new Map<string, number>(),
     candleLimit = 150,
     htfShortlistCount = 10,
+    targetTimestampMs,
   } = params;
 
   if (markets.length === 0) return [];
   const symbols = markets.map((m) => m.symbol);
-  const candleMap = await fetchMultiCandlesFn(symbols, tfSec, candleLimit);
+  const [candleMap] = await Promise.all([
+    fetchMultiCandlesFn(symbols, tfSec, candleLimit),
+    getEconomicCalendar(false).catch(() => null),
+  ]);
 
   // Pass 1: 60-Strategy scan on full 150-bar history
   const pass1: MarketAnalysisDiagnostics[] = [];
@@ -2605,6 +2644,7 @@ export async function runDeepMultiPassAnalysis(params: {
         tfSec,
         config,
         cooldownLossAtMs: recentLossMap.get(m.symbol),
+        targetTimestampMs,
       }),
     );
   }
@@ -2648,6 +2688,7 @@ export async function runDeepMultiPassAnalysis(params: {
       config,
       higherTfCandles: htf.candles,
       cooldownLossAtMs: recentLossMap.get(m.symbol),
+      targetTimestampMs,
     });
     upgradedMap.set(item.symbol, reAnalyzed);
   }
