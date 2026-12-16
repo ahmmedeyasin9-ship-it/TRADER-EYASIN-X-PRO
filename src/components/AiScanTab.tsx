@@ -25,7 +25,7 @@ interface Props {
 const FEATURES = [
   'Dual Engine: Gemini Vision AI + Unlimited Local Quant Engine',
   'Auto-switches seamlessly to Local Engine if Gemini quota ends',
-  '15 A-to-Z strategy checks (Structure, S/R, RSI/MACD, Fib, MTF)',
+  '60 A-to-Z strategy checks (Structure, SMC, Quant, OTC Guard, MTF)',
   'Works with Real Market and OTC candlestick charts',
 ];
 
@@ -266,7 +266,7 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
             </div>
             <h1 className="font-display text-2xl font-bold text-slate-50">AI & Local Chart Scan</h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Upload any chart screenshot for Gemini Vision AI + Built-in Local Quant Engine analysis with 15 A-to-Z
+              Upload any chart screenshot for Gemini Vision AI + Built-in Local Quant Engine analysis with 60 A-to-Z
               trading strategies.
             </p>
           </div>
@@ -295,7 +295,7 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
           <p className="text-[11px] text-slate-500 leading-relaxed">
             Opens Plans — choose Weekly ($7) or Monthly ($15) to unlock AI & Local Chart Scan.
             <br />
-            Live & Future 15-Strategy Signals already work without Gemini limits.
+            Live & Future 60-Strategy Signals already work without Gemini limits.
           </p>
         </section>
       </div>
@@ -347,7 +347,7 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
         {markets.length > 0 && (
           <div className="space-y-1">
             <label className="text-[11px] text-slate-400 block">
-              Optional Pair Cross-Check (merges screenshot with live 15-strategy candles)
+              Optional Pair Cross-Check (merges screenshot with live 60-strategy candles)
             </label>
             <select
               value={optionalSymbol}

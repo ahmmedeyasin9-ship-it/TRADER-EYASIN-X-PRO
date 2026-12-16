@@ -82,6 +82,16 @@ export interface MarketAnalysisDiagnostics {
     fundamentalBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
     fundamentalNote: string;
     volatilityRegime: 'OPTIMAL' | 'EXPANSION' | 'SQUEEZE' | 'EXTREME_SPIKE' | 'DEAD_FLAT';
+    totalStrategies: number;
+    agreedStrategies: number;
+    opposingStrategies: number;
+    consensusPct: number;
+    choppinessIndex: number;
+    kaufmanEr: number;
+    hurstExponent: number;
+    selfAuditWinRate: number | null;
+    otcTrapRisk: 'LOW' | 'MEDIUM' | 'HIGH';
+    mtfConfirmed: boolean;
   };
   strategyMatrix: StrategyFactor[];
   supportingEvidence: string[];
@@ -96,12 +106,38 @@ export function formatTimeframeLabel(tfSec: number): string {
   return `${Math.round(tfSec / 3600)}h`;
 }
 
+export function getHigherTimeframeSec(tfSec: number): number {
+  if (tfSec <= 30) return 180;
+  if (tfSec <= 60) return 300;
+  if (tfSec <= 120) return 300;
+  if (tfSec <= 300) return 900;
+  if (tfSec <= 900) return 3600;
+  return 3600;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
 function computeEmaSeries(values: number[], period: number): number[] {
   if (values.length === 0) return [];
   const k = 2 / (period + 1);
   const out: number[] = [values[0]];
   for (let i = 1; i < values.length; i++) {
     out.push(values[i] * k + out[i - 1] * (1 - k));
+  }
+  return out;
+}
+
+function computeSmaSeries(values: number[], period: number): number[] {
+  if (values.length === 0) return [];
+  const out: number[] = [];
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= period) sum -= values[i - period];
+    const denom = Math.min(i + 1, period);
+    out.push(sum / denom);
   }
   return out;
 }
@@ -138,6 +174,7 @@ function computeMacd(closes: number[]): {
   signalLine: number;
   histogram: number;
   prevHistogram: number;
+  prev2Histogram: number;
   crossedUp: boolean;
   crossedDown: boolean;
 } {
@@ -147,6 +184,7 @@ function computeMacd(closes: number[]): {
       signalLine: 0,
       histogram: 0,
       prevHistogram: 0,
+      prev2Histogram: 0,
       crossedUp: false,
       crossedDown: false,
     };
@@ -164,19 +202,21 @@ function computeMacd(closes: number[]): {
   const prevMacd = macdSeries[n - 1] ?? macdLine;
   const prevSignal = signalSeries[n - 1] ?? signalLine;
   const prevHistogram = prevMacd - prevSignal;
+  const prev2Histogram = (macdSeries[n - 2] ?? prevMacd) - (signalSeries[n - 2] ?? prevSignal);
 
   return {
     macdLine,
     signalLine,
     histogram,
     prevHistogram,
+    prev2Histogram,
     crossedUp: prevHistogram <= 0 && histogram > 0,
     crossedDown: prevHistogram >= 0 && histogram < 0,
   };
 }
 
-function computeStochastic(candles: NxeCandle[], kPeriod = 14, dPeriod = 3): { k: number; d: number } {
-  if (candles.length < kPeriod + dPeriod) return { k: 50, d: 50 };
+function computeStochastic(candles: NxeCandle[], kPeriod = 14, dPeriod = 3): { k: number; d: number; prevK: number } {
+  if (candles.length < kPeriod + dPeriod) return { k: 50, d: 50, prevK: 50 };
   const kValues: number[] = [];
   for (let i = kPeriod - 1; i < candles.length; i++) {
     let highest = -Infinity;
@@ -189,9 +229,10 @@ function computeStochastic(candles: NxeCandle[], kPeriod = 14, dPeriod = 3): { k
     kValues.push(denom > 0 ? ((candles[i].close - lowest) / denom) * 100 : 50);
   }
   const latestK = kValues[kValues.length - 1] ?? 50;
+  const prevK = kValues[kValues.length - 2] ?? latestK;
   const recentKs = kValues.slice(-dPeriod);
   const d = recentKs.reduce((a, b) => a + b, 0) / Math.max(1, recentKs.length);
-  return { k: latestK, d };
+  return { k: latestK, d, prevK };
 }
 
 function computeAtrSeries(candles: NxeCandle[], period = 14): number[] {
@@ -244,7 +285,7 @@ function computeAdx(candles: NxeCandle[], period = 14): { adx: number; plusDi: n
   const adxSeries = computeEmaSeries(dxSeries, period);
   const adx = adxSeries[adxSeries.length - 1] ?? 18;
   return {
-    adx: Math.min(100, Math.max(0, adx)),
+    adx: clamp(adx, 0, 100),
     plusDi: lastPlusDi,
     minusDi: lastMinusDi,
   };
@@ -252,7 +293,7 @@ function computeAdx(candles: NxeCandle[], period = 14): { adx: number; plusDi: n
 
 function detectRsiDivergence(candles: NxeCandle[], rsiSeries: number[]): 'BULLISH' | 'BEARISH' | 'NONE' {
   if (candles.length < 24 || rsiSeries.length !== candles.length) return 'NONE';
-  const start = Math.max(2, candles.length - 26);
+  const start = Math.max(2, candles.length - 28);
   const swingLows: Array<{ idx: number; price: number; rsi: number }> = [];
   const swingHighs: Array<{ idx: number; price: number; rsi: number }> = [];
 
@@ -332,7 +373,6 @@ function detectPatterns(candles: NxeCandle[]): {
   const labels: string[] = [];
   const paNotes: string[] = [];
 
-  // 1. Bullish / Bearish Engulfing
   if (isBull1 && isBear2 && c1.close > c2.open && c1.open <= c2.close && body1 > body2 * 1.05) {
     bullishPoints += 12;
     labels.push('Bullish Engulfing');
@@ -341,7 +381,6 @@ function detectPatterns(candles: NxeCandle[]): {
     labels.push('Bearish Engulfing');
   }
 
-  // 2. Morning Star / Evening Star (3-bar reversal)
   const mid2Bull = c2.open - body2 * 0.5;
   const mid2Bear = c2.open + body2 * 0.5;
   if (c3.close < c3.open && body2 / range2 < 0.35 && isBull1 && c1.close > (c3.open + c3.close) / 2) {
@@ -352,7 +391,6 @@ function detectPatterns(candles: NxeCandle[]): {
     labels.push('Evening Star');
   }
 
-  // 3. Piercing Line / Dark Cloud Cover
   if (isBear2 && isBull1 && c1.open < c2.close && c1.close > mid2Bull && c1.close < c2.open) {
     bullishPoints += 8;
     labels.push('Piercing Line');
@@ -361,7 +399,6 @@ function detectPatterns(candles: NxeCandle[]): {
     labels.push('Dark Cloud Cover');
   }
 
-  // 4. Pin Bar / Hammer / Shooting Star
   if (lowerWick1 >= body1 * 1.9 && upperWick1 <= body1 * 0.75 && lowerWick1 / range1 >= 0.5) {
     bullishPoints += 11;
     paBull += 5;
@@ -374,7 +411,6 @@ function detectPatterns(candles: NxeCandle[]): {
     paNotes.push('Seller Wick Rejection');
   }
 
-  // Live forming wick pressure
   if (lowerWick0 >= body0 * 1.7 && lowerWick0 / range0 >= 0.45) {
     paBull += 4;
     paNotes.push('Live Lower Wick Reject');
@@ -383,7 +419,6 @@ function detectPatterns(candles: NxeCandle[]): {
     paNotes.push('Live Upper Wick Reject');
   }
 
-  // 5. Three White Soldiers / Three Black Crows
   if (isBull2 && isBull1 && isBull0 && c0.close > c1.close && c1.close > c2.close && body1 / range1 > 0.45) {
     bullishPoints += 9;
     paBull += 4;
@@ -394,7 +429,6 @@ function detectPatterns(candles: NxeCandle[]): {
     labels.push('3 Black Crows');
   }
 
-  // 6. Strong directional candle / Marubozu / 2-bar continuation
   if (isBull1 && body1 / range1 >= 0.56) {
     bullishPoints += body1 / range1 >= 0.72 ? 8 : 6;
     paBull += 4;
@@ -407,7 +441,6 @@ function detectPatterns(candles: NxeCandle[]): {
     paNotes.push('Impulsive Supply Leg');
   }
 
-  // Breakout over prior bar high/low
   if (isBull1 && c1.close > c2.high && c0.close >= c1.open) {
     paBull += 4;
     if (paNotes.length === 0) paNotes.push('Bar High Breakout');
@@ -416,7 +449,6 @@ function detectPatterns(candles: NxeCandle[]): {
     if (paNotes.length === 0) paNotes.push('Bar Low Breakdown');
   }
 
-  // 7. Inside Bar Breakout
   const insidePrev = c1.high <= c2.high && c1.low >= c2.low;
   if (insidePrev && c0.close > c2.high) {
     paBull += 5;
@@ -426,7 +458,6 @@ function detectPatterns(candles: NxeCandle[]): {
     paNotes.push('Inside-Bar Downside Break');
   }
 
-  // 8. Doji Indecision Filter
   if (body1 / range1 < 0.13 && lowerWick1 < range1 * 0.48 && upperWick1 < range1 * 0.48) {
     bullishPoints = Math.max(0, bullishPoints - 5);
     bearishPoints = Math.max(0, bearishPoints - 5);
@@ -456,8 +487,10 @@ function analyzeMarketStructureAndFib(candles: NxeCandle[], price: number, atr: 
   srBull: number;
   srBear: number;
   srContext: string;
+  swingHighs: Array<{ idx: number; val: number }>;
+  swingLows: Array<{ idx: number; val: number }>;
 } {
-  const window = candles.slice(-70);
+  const window = candles.slice(-90);
   const swingLows: Array<{ idx: number; val: number }> = [];
   const swingHighs: Array<{ idx: number; val: number }> = [];
 
@@ -472,8 +505,6 @@ function analyzeMarketStructureAndFib(candles: NxeCandle[], price: number, atr: 
   }
 
   const safeAtr = Math.max(atr, price * 0.0002);
-
-  // Cluster S/R zones to prioritize multi-touch key levels
   const supportsBelow = swingLows.filter((s) => s.val <= price + safeAtr * 0.35).sort((a, b) => b.val - a.val);
   const resistancesAbove = swingHighs.filter((s) => s.val >= price - safeAtr * 0.35).sort((a, b) => a.val - b.val);
 
@@ -506,17 +537,16 @@ function analyzeMarketStructureAndFib(candles: NxeCandle[], price: number, atr: 
     } else if (dist > 0.9 && dist <= 2.4) {
       srBear += 3;
     }
-    if (dist > 1.2) srBull += 3; // Clean upside room before next resistance barrier
+    if (dist > 1.2) srBull += 3;
   } else {
     srBull += 3;
   }
   if (support !== null && (price - support) / safeAtr > 1.2) {
-    srBear += 3; // Clean downside room before next support barrier
+    srBear += 3;
   } else if (support === null) {
     srBear += 3;
   }
 
-  // Market Structure (HH/HL, LH/LL, BOS, CHoCH)
   let structure: MarketAnalysisDiagnostics['indicators']['marketStructure'] = 'CONSOLIDATION';
   let structBull = 0;
   let structBear = 0;
@@ -544,7 +574,6 @@ function analyzeMarketStructureAndFib(candles: NxeCandle[], price: number, atr: 
     }
   }
 
-  // Fibonacci Retracement over recent major leg
   const recentHighObj = swingHighs[swingHighs.length - 1] ?? {
     idx: window.length - 2,
     val: Math.max(...window.slice(-30).map((c) => c.high)),
@@ -561,18 +590,16 @@ function analyzeMarketStructureAndFib(candles: NxeCandle[], price: number, atr: 
   let fibRetracePct = 0;
 
   if (recentHighObj.idx > recentLowObj.idx) {
-    // Upswing leg -> retracement down from high
     const retrace = (recentHighObj.val - price) / legSpan;
-    fibRetracePct = Math.round(Math.max(0, Math.min(1.5, retrace)) * 1000) / 10;
+    fibRetracePct = Math.round(clamp(retrace, 0, 1.5) * 1000) / 10;
     if (retrace >= 0.36 && retrace <= 0.65) {
       fibGoldenZone = retrace >= 0.48 && retrace <= 0.65;
       fibBull = fibGoldenZone ? 4 : 2;
       notes.push(`Fib ${Math.round(retrace * 100)}% Support`);
     }
   } else {
-    // Downswing leg -> retracement up from low
     const retrace = (price - recentLowObj.val) / legSpan;
-    fibRetracePct = Math.round(Math.max(0, Math.min(1.5, retrace)) * 1000) / 10;
+    fibRetracePct = Math.round(clamp(retrace, 0, 1.5) * 1000) / 10;
     if (retrace >= 0.36 && retrace <= 0.65) {
       fibGoldenZone = retrace >= 0.48 && retrace <= 0.65;
       fibBear = fibGoldenZone ? 4 : 2;
@@ -593,6 +620,8 @@ function analyzeMarketStructureAndFib(candles: NxeCandle[], price: number, atr: 
     srBull: Math.min(12, srBull),
     srBear: Math.min(12, srBear),
     srContext: notes.length > 0 ? notes.slice(0, 2).join(' · ') : 'Mid-Range Clearance',
+    swingHighs,
+    swingLows,
   };
 }
 
@@ -612,6 +641,14 @@ function synthesizeHigherTimeframe(candles: NxeCandle[], factor = 3): NxeCandle[
   return out;
 }
 
+function getBarVolumeProxy(c: NxeCandle): number {
+  const rawVol = (c as NxeCandle & { volume?: number }).volume;
+  if (typeof rawVol === 'number' && rawVol > 0) return rawVol;
+  const range = Math.max(1e-9, c.high - c.low);
+  const bodyRatio = Math.abs(c.close - c.open) / range;
+  return range * (0.4 + bodyRatio * 0.8);
+}
+
 function analyzeVolumeProxy(candles: NxeCandle[]): {
   bias: 'BUY_PRESSURE' | 'SELL_PRESSURE' | 'BALANCED';
   ratio: number;
@@ -623,14 +660,7 @@ function analyzeVolumeProxy(candles: NxeCandle[]): {
     return { bias: 'BALANCED', ratio: 1, bullPoints: 0, bearPoints: 0, note: 'Neutral flow' };
   }
   const recent = candles.slice(-22);
-  const vols = recent.map((c) => {
-    const rawVol = (c as NxeCandle & { volume?: number }).volume;
-    if (typeof rawVol === 'number' && rawVol > 0) return rawVol;
-    const range = Math.max(1e-9, c.high - c.low);
-    const bodyRatio = Math.abs(c.close - c.open) / range;
-    return range * (0.4 + bodyRatio * 0.8);
-  });
-
+  const vols = recent.map(getBarVolumeProxy);
   const avgVol = vols.slice(0, 18).reduce((a, b) => a + b, 0) / 18;
   const lastVol = (vols[vols.length - 1] + vols[vols.length - 2]) / 2;
   const ratio = avgVol > 0 ? lastVol / avgVol : 1;
@@ -681,6 +711,8 @@ function analyzePsychology(candles: NxeCandle[], price: number, precision: numbe
   bearPenalty: number;
   bullBoost: number;
   bearBoost: number;
+  nearRoundLevel: boolean;
+  roundPrice: number;
 } {
   const last6 = candles.slice(-6);
   let consecBull = 0;
@@ -691,41 +723,46 @@ function analyzePsychology(candles: NxeCandle[], price: number, precision: numbe
     else break;
   }
 
-  // Round psychological price check (.000 / .500)
   const scale = 10 ** Math.max(0, precision - 2);
   const scaled = price * scale;
+  const roundPrice = Math.round(scaled) / scale;
   const distToRound = Math.abs(scaled - Math.round(scaled)) / scale;
-  const nearPsychLevel = atr > 0 && distToRound <= atr * 0.25;
+  const nearRoundLevel = atr > 0 && distToRound <= atr * 0.28;
 
-  if (consecBull >= 5 && rsi14 >= 74) {
+  if (consecBull >= 5 && rsi14 >= 72) {
     return {
       state: 'FOMO Overbought Trap (Exhaustion Risk)',
-      bullPenalty: 8,
+      bullPenalty: 9,
       bearPenalty: 0,
       bullBoost: 0,
       bearBoost: 3,
+      nearRoundLevel,
+      roundPrice,
     };
   }
-  if (consecBear >= 5 && rsi14 <= 26) {
+  if (consecBear >= 5 && rsi14 <= 28) {
     return {
       state: 'Panic Capitulation (Bounce Watch)',
       bullPenalty: 0,
-      bearPenalty: 8,
+      bearPenalty: 9,
       bullBoost: 3,
       bearBoost: 0,
+      nearRoundLevel,
+      roundPrice,
     };
   }
 
   return {
-    state: nearPsychLevel ? 'Near Psychological Round Level' : 'Disciplined Crowd Sentiment',
+    state: nearRoundLevel ? 'Near Psychological Round Level' : 'Disciplined Crowd Sentiment',
     bullPenalty: 0,
     bearPenalty: 0,
     bullBoost: 2,
     bearBoost: 2,
+    nearRoundLevel,
+    roundPrice,
   };
 }
 
-// Strategy 16: Institutional VWAP Anchor (Volume-Weighted Fair Value)
 function analyzeVwapAnchor(candles: NxeCandle[], price: number, atr14: number): {
   vwap: number;
   bullPoints: number;
@@ -741,8 +778,7 @@ function analyzeVwapAnchor(candles: NxeCandle[], price: number, atr14: number): 
   let vSum = 0;
   for (const c of slice) {
     const typical = (c.high + c.low + c.close) / 3;
-    const range = Math.max(1e-9, c.high - c.low);
-    const weight = range * (0.5 + Math.abs(c.close - c.open) / range);
+    const weight = getBarVolumeProxy(c);
     pvSum += typical * weight;
     vSum += weight;
   }
@@ -777,7 +813,6 @@ function analyzeVwapAnchor(candles: NxeCandle[], price: number, atr14: number): 
   };
 }
 
-// Strategy 17: SMC Liquidity Sweep & Fair Value Gap (Stop-Hunt Reversal)
 function detectLiquiditySweepAndFvg(candles: NxeCandle[], atr14: number): {
   bullPoints: number;
   bearPoints: number;
@@ -807,7 +842,6 @@ function detectLiquiditySweepAndFvg(candles: NxeCandle[], atr14: number): {
     notes.push('Buy-side Liquidity Sweep');
   }
 
-  // Bullish or Bearish Fair Value Gap (FVG) reaction
   if (c2 && atr14 > 0) {
     if (c0.low > c2.high && c0.low - c2.high >= atr14 * 0.12 && c0.close > c0.open) {
       bullPoints += 3;
@@ -828,7 +862,6 @@ function detectLiquiditySweepAndFvg(candles: NxeCandle[], atr14: number): {
   };
 }
 
-// Strategy 18: EMA9/21 Trend Pullback Sniper (High-Win-Rate Binary Continuation)
 function analyzeEmaPullbackSniper(
   candles: NxeCandle[],
   ema9: number,
@@ -851,12 +884,7 @@ function analyzeEmaPullbackSniper(
   if (ema9 > ema21 && ema21 >= ema50 * 0.9995) {
     const touchedRibbon = c0.low <= ema9 + tol || c1.low <= ema9 + tol || c1.low <= ema21 + tol;
     if (touchedRibbon && c0.close > c0.open && c0.close > ema9) {
-      return {
-        bullPoints: 6,
-        bearPoints: 0,
-        signal: 'CALL',
-        summary: 'EMA9/21 Bullish Pullback Sniper',
-      };
+      return { bullPoints: 6, bearPoints: 0, signal: 'CALL', summary: 'EMA9/21 Bullish Pullback Sniper' };
     }
     if (c0.close > ema9 && c0.close > c0.open) {
       return { bullPoints: 3, bearPoints: 0, signal: 'CALL', summary: 'Aligned above EMA9 Ribbon' };
@@ -866,12 +894,7 @@ function analyzeEmaPullbackSniper(
   if (ema9 < ema21 && ema21 <= ema50 * 1.0005) {
     const touchedRibbon = c0.high >= ema9 - tol || c1.high >= ema9 - tol || c1.high >= ema21 - tol;
     if (touchedRibbon && c0.close < c0.open && c0.close < ema9) {
-      return {
-        bullPoints: 0,
-        bearPoints: 6,
-        signal: 'PUT',
-        summary: 'EMA9/21 Bearish Pullback Sniper',
-      };
+      return { bullPoints: 0, bearPoints: 6, signal: 'PUT', summary: 'EMA9/21 Bearish Pullback Sniper' };
     }
     if (c0.close < ema9 && c0.close < c0.open) {
       return { bullPoints: 0, bearPoints: 3, signal: 'PUT', summary: 'Aligned below EMA9 Ribbon' };
@@ -881,7 +904,6 @@ function analyzeEmaPullbackSniper(
   return { bullPoints: 0, bearPoints: 0, signal: 'NEUTRAL', summary: 'No clean EMA pullback' };
 }
 
-// Strategy 19: CCI(20) + Williams %R(14) Dual-Oscillator Confirmation
 function computeCciAndWilliamsR(candles: NxeCandle[]): {
   cci: number;
   willR: number;
@@ -908,23 +930,15 @@ function computeCciAndWilliamsR(candles: NxeCandle[]): {
   let bullPoints = 0;
   let bearPoints = 0;
   if (cci > 20 && cci < 165 && willR > -75 && willR < -12) bullPoints = 4;
-  else if (cci < -100 && willR < -80) bullPoints = 2; // oversold turn watch
+  else if (cci < -100 && willR < -80) bullPoints = 2;
 
   if (cci < -20 && cci > -165 && willR < -25 && willR > -88) bearPoints = 4;
-  else if (cci > 100 && willR > -20) bearPoints = 2; // overbought turn watch
+  else if (cci > 100 && willR > -20) bearPoints = 2;
 
   const signal = bullPoints > bearPoints ? 'CALL' : bearPoints > bullPoints ? 'PUT' : 'NEUTRAL';
-  return {
-    cci,
-    willR,
-    bullPoints,
-    bearPoints,
-    signal,
-    summary: `CCI ${cci.toFixed(0)} · %R ${willR.toFixed(0)}`,
-  };
+  return { cci, willR, bullPoints, bearPoints, signal, summary: `CCI ${cci.toFixed(0)} · %R ${willR.toFixed(0)}` };
 }
 
-// Strategy 20: Heikin-Ashi Momentum Flow & Close Conviction
 function analyzeHeikinAshiFlow(candles: NxeCandle[]): {
   bullPoints: number;
   bearPoints: number;
@@ -974,6 +988,848 @@ function analyzeHeikinAshiFlow(candles: NxeCandle[]): {
   return { bullPoints: 0, bearPoints: 0, signal: 'NEUTRAL', summary: 'HA Transition / Indecision' };
 }
 
+// ============================================================================
+// STRATEGIES 21-60: INSTITUTIONAL, STATISTICAL & OTC-ALGORITHM QUANT SYSTEMS
+// ============================================================================
+
+function computeIchimoku(candles: NxeCandle[], price: number): StrategyFactor {
+  if (candles.length < 52) {
+    return { id: 'ichimoku', name: '21. Ichimoku Kumo Cloud', signal: 'NEUTRAL', strength: 45, summary: 'Cloud warming' };
+  }
+  const midHL = (slice: NxeCandle[]) => (Math.max(...slice.map((c) => c.high)) + Math.min(...slice.map((c) => c.low))) / 2;
+  const tenkan = midHL(candles.slice(-9));
+  const kijun = midHL(candles.slice(-26));
+  const spanA = (tenkan + kijun) / 2;
+  const spanB = midHL(candles.slice(-52));
+  const cloudTop = Math.max(spanA, spanB);
+  const cloudBottom = Math.min(spanA, spanB);
+
+  if (price > cloudTop && tenkan >= kijun) {
+    return { id: 'ichimoku', name: '21. Ichimoku Kumo Cloud', signal: 'CALL', strength: 88, summary: 'Above Kumo · Bullish TK Cross' };
+  }
+  if (price < cloudBottom && tenkan <= kijun) {
+    return { id: 'ichimoku', name: '21. Ichimoku Kumo Cloud', signal: 'PUT', strength: 88, summary: 'Below Kumo · Bearish TK Cross' };
+  }
+  if (price >= cloudBottom && price <= cloudTop) {
+    return { id: 'ichimoku', name: '21. Ichimoku Kumo Cloud', signal: 'CAUTION', strength: 35, summary: 'Inside Kumo Cloud (Chop Risk)' };
+  }
+  return {
+    id: 'ichimoku',
+    name: '21. Ichimoku Kumo Cloud',
+    signal: tenkan > kijun ? 'CALL' : 'PUT',
+    strength: 62,
+    summary: tenkan > kijun ? 'TK Bullish Bias' : 'TK Bearish Bias',
+  };
+}
+
+function computeSupertrend(candles: NxeCandle[], atrPeriod = 10, mult = 3.0): StrategyFactor {
+  if (candles.length < atrPeriod + 8) {
+    return { id: 'supertrend', name: '22. Supertrend ATR(10,3)', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const atr = computeAtrSeries(candles, atrPeriod);
+  let upperBand = 0;
+  let lowerBand = 0;
+  let bull = true;
+  let prevBull = true;
+
+  for (let i = 1; i < candles.length; i++) {
+    const hl2 = (candles[i].high + candles[i].low) / 2;
+    const rawUpper = hl2 + mult * atr[i];
+    const rawLower = hl2 - mult * atr[i];
+    upperBand = i === 1 || rawUpper < upperBand || candles[i - 1].close > upperBand ? rawUpper : upperBand;
+    lowerBand = i === 1 || rawLower > lowerBand || candles[i - 1].close < lowerBand ? rawLower : lowerBand;
+    prevBull = bull;
+    if (bull && candles[i].close < lowerBand) bull = false;
+    else if (!bull && candles[i].close > upperBand) bull = true;
+  }
+
+  const flipped = bull !== prevBull;
+  return {
+    id: 'supertrend',
+    name: '22. Supertrend ATR(10,3)',
+    signal: bull ? 'CALL' : 'PUT',
+    strength: flipped ? 92 : 80,
+    summary: flipped ? (bull ? 'Fresh Bullish Flip' : 'Fresh Bearish Flip') : bull ? 'Bullish Trailing Band' : 'Bearish Trailing Band',
+  };
+}
+
+function computePsar(candles: NxeCandle[]): StrategyFactor {
+  if (candles.length < 15) {
+    return { id: 'psar', name: '23. Parabolic SAR', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  let bull = candles[1].close >= candles[0].close;
+  let sar = bull ? candles[0].low : candles[0].high;
+  let ep = bull ? candles[1].high : candles[1].low;
+  let af = 0.02;
+  let prevBull = bull;
+
+  for (let i = 2; i < candles.length; i++) {
+    const c = candles[i];
+    prevBull = bull;
+    sar = sar + af * (ep - sar);
+    if (bull) {
+      if (c.low < sar) {
+        bull = false;
+        sar = ep;
+        ep = c.low;
+        af = 0.02;
+      } else {
+        if (c.high > ep) {
+          ep = c.high;
+          af = Math.min(0.2, af + 0.02);
+        }
+        sar = Math.min(sar, candles[i - 1].low, candles[i - 2].low);
+      }
+    } else {
+      if (c.high > sar) {
+        bull = true;
+        sar = ep;
+        ep = c.high;
+        af = 0.02;
+      } else {
+        if (c.low < ep) {
+          ep = c.low;
+          af = Math.min(0.2, af + 0.02);
+        }
+        sar = Math.max(sar, candles[i - 1].high, candles[i - 2].high);
+      }
+    }
+  }
+
+  return {
+    id: 'psar',
+    name: '23. Parabolic SAR',
+    signal: bull ? 'CALL' : 'PUT',
+    strength: bull !== prevBull ? 88 : 74,
+    summary: bull !== prevBull ? (bull ? 'Fresh SAR Dot Flip Below' : 'Fresh SAR Dot Flip Above') : bull ? 'SAR Dots Below Price' : 'SAR Dots Above Price',
+  };
+}
+
+function computeMacroEmaStrategy(closes: number[], price: number): StrategyFactor {
+  const ema100Series = computeEmaSeries(closes, 100);
+  const ema200Series = computeEmaSeries(closes, 200);
+  const ema100 = ema100Series[ema100Series.length - 1] ?? price;
+  const ema200 = ema200Series[ema200Series.length - 1] ?? price;
+  if (price > ema100 && ema100 >= ema200) {
+    return { id: 'macro_ema', name: '24. Macro EMA 100/200', signal: 'CALL', strength: 88, summary: 'Above Institutional EMA100/200' };
+  }
+  if (price < ema100 && ema100 <= ema200) {
+    return { id: 'macro_ema', name: '24. Macro EMA 100/200', signal: 'PUT', strength: 88, summary: 'Below Institutional EMA100/200' };
+  }
+  return {
+    id: 'macro_ema',
+    name: '24. Macro EMA 100/200',
+    signal: price >= ema100 ? 'CALL' : 'PUT',
+    strength: 62,
+    summary: price >= ema100 ? 'Above EMA100 Pivot' : 'Below EMA100 Pivot',
+  };
+}
+
+function computeStochRsiFactor(rsiSeries: number[]): StrategyFactor {
+  if (rsiSeries.length < 20) {
+    return { id: 'stoch_rsi', name: '25. Stochastic RSI', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const kRaw: number[] = [];
+  for (let i = 13; i < rsiSeries.length; i++) {
+    const win = rsiSeries.slice(i - 13, i + 1);
+    const hi = Math.max(...win);
+    const lo = Math.min(...win);
+    kRaw.push(hi - lo > 0 ? ((rsiSeries[i] - lo) / (hi - lo)) * 100 : 50);
+  }
+  const kSmooth = computeSmaSeries(kRaw, 3);
+  const dSmooth = computeSmaSeries(kSmooth, 3);
+  const k = kSmooth[kSmooth.length - 1] ?? 50;
+  const d = dSmooth[dSmooth.length - 1] ?? 50;
+  const signal = k > d && k < 85 ? 'CALL' : k < d && k > 15 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'stoch_rsi',
+    name: '25. Stochastic RSI',
+    signal,
+    strength: Math.round(clamp(55 + Math.abs(k - d) * 1.4, 40, 92)),
+    summary: `K ${k.toFixed(0)} / D ${d.toFixed(0)}`,
+  };
+}
+
+function computeMfiProxyFactor(candles: NxeCandle[]): StrategyFactor {
+  if (candles.length < 18) {
+    return { id: 'mfi_proxy', name: '26. Money Flow (MFI 14)', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const slice = candles.slice(-16);
+  let pos = 0;
+  let neg = 0;
+  for (let i = 1; i < slice.length; i++) {
+    const tp = (slice[i].high + slice[i].low + slice[i].close) / 3;
+    const prevTp = (slice[i - 1].high + slice[i - 1].low + slice[i - 1].close) / 3;
+    const mf = tp * getBarVolumeProxy(slice[i]);
+    if (tp > prevTp) pos += mf;
+    else if (tp < prevTp) neg += mf;
+  }
+  const mfi = neg === 0 ? 100 : 100 - 100 / (1 + pos / neg);
+  const signal = mfi >= 53 && mfi <= 78 ? 'CALL' : mfi <= 47 && mfi >= 22 ? 'PUT' : mfi > 82 || mfi < 18 ? 'CAUTION' : 'NEUTRAL';
+  return {
+    id: 'mfi_proxy',
+    name: '26. Money Flow (MFI 14)',
+    signal,
+    strength: Math.round(clamp(Math.abs(mfi - 50) * 2.2 + 30, 30, 90)),
+    summary: `MFI ${mfi.toFixed(1)}`,
+  };
+}
+
+function computeMultiRocFactor(closes: number[], price: number): StrategyFactor {
+  const r5 = closes.length > 5 ? ((price - closes[closes.length - 6]) / Math.max(1e-9, closes[closes.length - 6])) * 100 : 0;
+  const r10 = closes.length > 10 ? ((price - closes[closes.length - 11]) / Math.max(1e-9, closes[closes.length - 11])) * 100 : 0;
+  const r20 = closes.length > 20 ? ((price - closes[closes.length - 21]) / Math.max(1e-9, closes[closes.length - 21])) * 100 : 0;
+  const signal = r5 > 0 && r10 > 0 && r20 > 0 ? 'CALL' : r5 < 0 && r10 < 0 && r20 < 0 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'multi_roc',
+    name: '27. Multi-ROC (5/10/20)',
+    signal,
+    strength: signal === 'NEUTRAL' ? 45 : 84,
+    summary: `5:${r5 >= 0 ? '+' : ''}${r5.toFixed(2)}% · 20:${r20 >= 0 ? '+' : ''}${r20.toFixed(2)}%`,
+  };
+}
+
+function computeAwesomeOscillator(candles: NxeCandle[]): StrategyFactor {
+  if (candles.length < 36) {
+    return { id: 'awesome_osc', name: '28. Awesome Oscillator', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const mids = candles.map((c) => (c.high + c.low) / 2);
+  const s5 = computeSmaSeries(mids, 5);
+  const s34 = computeSmaSeries(mids, 34);
+  const ao = s5[s5.length - 1] - s34[s34.length - 1];
+  const prevAo = s5[s5.length - 2] - s34[s34.length - 2];
+  const signal = ao > 0 && ao >= prevAo ? 'CALL' : ao < 0 && ao <= prevAo ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'awesome_osc',
+    name: '28. Awesome Oscillator',
+    signal,
+    strength: signal === 'NEUTRAL' ? 45 : 78,
+    summary: ao >= 0 ? `Bullish AO (${ao >= prevAo ? 'Rising' : 'Cooling'})` : `Bearish AO (${ao <= prevAo ? 'Expanding' : 'Cooling'})`,
+  };
+}
+
+function computeTrixFactor(closes: number[]): StrategyFactor {
+  if (closes.length < 36) {
+    return { id: 'trix12', name: '29. TRIX(12) Smooth Impulse', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const e1 = computeEmaSeries(closes.map((v) => Math.log(Math.max(1e-9, v))), 12);
+  const e2 = computeEmaSeries(e1, 12);
+  const e3 = computeEmaSeries(e2, 12);
+  const n = e3.length - 1;
+  const trix = (e3[n] - e3[n - 1]) * 10000;
+  const prevTrix = (e3[n - 1] - e3[n - 2]) * 10000;
+  const signal = trix > 0 && trix >= prevTrix ? 'CALL' : trix < 0 && trix <= prevTrix ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'trix12',
+    name: '29. TRIX(12) Smooth Impulse',
+    signal,
+    strength: signal === 'NEUTRAL' ? 44 : 80,
+    summary: `TRIX ${trix >= 0 ? '+' : ''}${trix.toFixed(2)} bps`,
+  };
+}
+
+function computeUltimateOscillator(candles: NxeCandle[]): StrategyFactor {
+  if (candles.length < 30) {
+    return { id: 'ultimate_osc', name: '30. Ultimate Osc (7/14/28)', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const bps: number[] = [];
+  const trs: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const c = candles[i];
+    const prevClose = candles[i - 1].close;
+    const minLow = Math.min(c.low, prevClose);
+    const maxHigh = Math.max(c.high, prevClose);
+    bps.push(c.close - minLow);
+    trs.push(Math.max(1e-9, maxHigh - minLow));
+  }
+  const avgRatio = (len: number) => {
+    const bpSum = bps.slice(-len).reduce((a, b) => a + b, 0);
+    const trSum = trs.slice(-len).reduce((a, b) => a + b, 0);
+    return trSum > 0 ? bpSum / trSum : 0.5;
+  };
+  const uo = ((4 * avgRatio(7) + 2 * avgRatio(14) + avgRatio(28)) / 7) * 100;
+  const signal = uo >= 53 && uo <= 72 ? 'CALL' : uo <= 47 && uo >= 28 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'ultimate_osc',
+    name: '30. Ultimate Osc (7/14/28)',
+    signal,
+    strength: Math.round(clamp(Math.abs(uo - 50) * 2.4 + 35, 35, 88)),
+    summary: `UO ${uo.toFixed(1)}`,
+  };
+}
+
+function computeCmoFactor(closes: number[]): StrategyFactor {
+  if (closes.length < 16) {
+    return { id: 'cmo14', name: '31. Chande Momentum (14)', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const slice = closes.slice(-15);
+  let up = 0;
+  let down = 0;
+  for (let i = 1; i < slice.length; i++) {
+    const d = slice[i] - slice[i - 1];
+    if (d > 0) up += d;
+    else down += Math.abs(d);
+  }
+  const cmo = up + down > 0 ? ((up - down) / (up + down)) * 100 : 0;
+  const signal = cmo >= 12 && cmo <= 60 ? 'CALL' : cmo <= -12 && cmo >= -60 ? 'PUT' : Math.abs(cmo) > 68 ? 'CAUTION' : 'NEUTRAL';
+  return {
+    id: 'cmo14',
+    name: '31. Chande Momentum (14)',
+    signal,
+    strength: Math.round(clamp(Math.abs(cmo) * 1.1 + 30, 30, 88)),
+    summary: `CMO ${cmo >= 0 ? '+' : ''}${cmo.toFixed(1)}`,
+  };
+}
+
+function computeKdjFactor(candles: NxeCandle[]): StrategyFactor {
+  const { k, d } = computeStochastic(candles, 9, 3);
+  const j = 3 * k - 2 * d;
+  const signal = k > d && j > 15 && j < 95 ? 'CALL' : k < d && j < 85 && j > 5 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'kdj_933',
+    name: '32. KDJ(9,3,3) J-Line',
+    signal,
+    strength: signal === 'NEUTRAL' ? 45 : 79,
+    summary: `K ${k.toFixed(0)} · D ${d.toFixed(0)} · J ${j.toFixed(0)}`,
+  };
+}
+
+function computeMacdAccelerationFactor(macd: ReturnType<typeof computeMacd>): StrategyFactor {
+  const accel = macd.histogram - macd.prevHistogram;
+  const zeroBull = macd.macdLine > 0;
+  const signal = zeroBull && accel > 0 ? 'CALL' : !zeroBull && accel < 0 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'macd_accel',
+    name: '33. MACD Zero & Accel',
+    signal,
+    strength: signal === 'NEUTRAL' ? 45 : 83,
+    summary: `${zeroBull ? 'Above 0' : 'Below 0'} · ${accel >= 0 ? 'Accel +' : 'Accel -'}`,
+  };
+}
+
+function computeFisherTransform(candles: NxeCandle[]): StrategyFactor {
+  if (candles.length < 14) {
+    return { id: 'fisher10', name: '34. Fisher Transform (10)', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  let val = 0;
+  let fisher = 0;
+  let prevFisher = 0;
+  for (let i = 9; i < candles.length; i++) {
+    const slice = candles.slice(i - 9, i + 1);
+    const hh = Math.max(...slice.map((c) => c.high));
+    const ll = Math.min(...slice.map((c) => c.low));
+    const mid = (candles[i].high + candles[i].low) / 2;
+    const raw = hh > ll ? 2 * ((mid - ll) / (hh - ll) - 0.5) : 0;
+    val = clamp(0.66 * raw + 0.34 * val, -0.999, 0.999);
+    prevFisher = fisher;
+    fisher = 0.5 * Math.log((1 + val) / (1 - val)) + 0.5 * fisher;
+  }
+  const signal = fisher > prevFisher ? 'CALL' : fisher < prevFisher ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'fisher10',
+    name: '34. Fisher Transform (10)',
+    signal,
+    strength: Math.round(clamp(55 + Math.abs(fisher - prevFisher) * 60, 40, 90)),
+    summary: `Fisher ${fisher.toFixed(2)} (${fisher > prevFisher ? 'Rising' : 'Falling'})`,
+  };
+}
+
+function computeDpoFactor(closes: number[]): StrategyFactor {
+  if (closes.length < 22) {
+    return { id: 'dpo14', name: '35. Detrended Osc (DPO)', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const sma14 = computeSmaSeries(closes, 14);
+  const shift = 8;
+  const priceRef = closes[closes.length - 1];
+  const smaRef = sma14[Math.max(0, sma14.length - 1 - shift)];
+  const dpo = priceRef - smaRef;
+  const signal = dpo > 0 ? 'CALL' : dpo < 0 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'dpo14',
+    name: '35. Detrended Osc (DPO)',
+    signal,
+    strength: 70,
+    summary: dpo >= 0 ? 'Positive Short Cycle' : 'Negative Short Cycle',
+  };
+}
+
+function computeRviFactor(candles: NxeCandle[]): StrategyFactor {
+  if (candles.length < 16) {
+    return { id: 'rvi10', name: '36. Relative Vigor Index', signal: 'NEUTRAL', strength: 45, summary: 'Warming' };
+  }
+  const slice = candles.slice(-14);
+  let num = 0;
+  let den = 0;
+  for (const c of slice.slice(-10)) {
+    num += c.close - c.open;
+    den += Math.max(1e-9, c.high - c.low);
+  }
+  const rvi = den > 0 ? num / den : 0;
+  const signal = rvi > 0.08 ? 'CALL' : rvi < -0.08 ? 'PUT' : 'NEUTRAL';
+  return {
+    id: 'rvi10',
+    name: '36. Relative Vigor Index',
+    signal,
+    strength: Math.round(clamp(50 + Math.abs(rvi) * 140, 42, 88)),
+    summary: `RVI ${rvi >= 0 ? '+' : ''}${rvi.toFixed(2)}`,
+  };
+}
+
+function computeQuantChannelAndStatStrategies(params: {
+  candles: NxeCandle[];
+  closes: number[];
+  price: number;
+  atr14: number;
+  bbUpper: number;
+  bbLower: number;
+  bbMean: number;
+  bbStd: number;
+  bbPercentB: number;
+  precision: number;
+}): {
+  factors: StrategyFactor[];
+  choppinessIndex: number;
+  kaufmanEr: number;
+  hurstExponent: number;
+  linRegR2: number;
+  zScore: number;
+  quantBull: number;
+  quantBear: number;
+} {
+  const { candles, closes, price, atr14, bbUpper, bbLower, bbMean, bbStd, precision } = params;
+  const ema20Series = computeEmaSeries(closes, 20);
+  const ema20 = ema20Series[ema20Series.length - 1] ?? price;
+
+  // 37. Keltner Channel
+  const kcUpper = ema20 + atr14 * 1.5;
+  const kcLower = ema20 - atr14 * 1.5;
+  const kcSig: StrategyFactor['signal'] =
+    price > ema20 && price <= kcUpper ? 'CALL' : price < ema20 && price >= kcLower ? 'PUT' : price > kcUpper ? 'CAUTION' : price < kcLower ? 'CAUTION' : 'NEUTRAL';
+
+  // 38. Donchian Channel (20)
+  const dcSlice = candles.slice(-21, -1);
+  const dcHigh = dcSlice.length > 0 ? Math.max(...dcSlice.map((c) => c.high)) : price;
+  const dcLow = dcSlice.length > 0 ? Math.min(...dcSlice.map((c) => c.low)) : price;
+  const dcMid = (dcHigh + dcLow) / 2;
+  const dcSig: StrategyFactor['signal'] = price > dcMid ? 'CALL' : price < dcMid ? 'PUT' : 'NEUTRAL';
+
+  // 39. TTM Squeeze
+  const squeezeOn = bbUpper < kcUpper && bbLower > kcLower;
+  const squeezeSig: StrategyFactor['signal'] = squeezeOn ? 'CAUTION' : price > ema20 ? 'CALL' : 'PUT';
+
+  // 40. Linear Regression Slope(20) & R²
+  const regSlice = closes.slice(-20);
+  const m = regSlice.length;
+  let sumX = 0;
+  let sumY = 0;
+  let sumXY = 0;
+  let sumXX = 0;
+  for (let i = 0; i < m; i++) {
+    sumX += i;
+    sumY += regSlice[i];
+    sumXY += i * regSlice[i];
+    sumXX += i * i;
+  }
+  const denom = Math.max(1e-9, m * sumXX - sumX * sumX);
+  const slope = (m * sumXY - sumX * sumY) / denom;
+  const intercept = (sumY - slope * sumX) / Math.max(1, m);
+  let ssTot = 0;
+  let ssRes = 0;
+  const yMean = sumY / Math.max(1, m);
+  for (let i = 0; i < m; i++) {
+    const pred = slope * i + intercept;
+    ssTot += (regSlice[i] - yMean) ** 2;
+    ssRes += (regSlice[i] - pred) ** 2;
+  }
+  const linRegR2 = ssTot > 0 ? clamp(1 - ssRes / ssTot, 0, 1) : 0;
+  const regSig: StrategyFactor['signal'] = linRegR2 >= 0.35 ? (slope > 0 ? 'CALL' : 'PUT') : 'NEUTRAL';
+
+  // 41. Z-Score(20)
+  const zScore = bbStd > 0 ? (price - bbMean) / bbStd : 0;
+  const zSig: StrategyFactor['signal'] =
+    zScore >= 0.25 && zScore <= 1.85 ? 'CALL' : zScore <= -0.25 && zScore >= -1.85 ? 'PUT' : Math.abs(zScore) > 2.2 ? 'CAUTION' : 'NEUTRAL';
+
+  // 42. Hurst-like Lag-1 Autocorrelation (Persistence vs Mean-Reversion)
+  const retSlice = closes.slice(-41);
+  const rets: number[] = [];
+  for (let i = 1; i < retSlice.length; i++) {
+    rets.push(retSlice[i] - retSlice[i - 1]);
+  }
+  let sameSign = 0;
+  for (let i = 1; i < rets.length; i++) {
+    if ((rets[i] > 0 && rets[i - 1] > 0) || (rets[i] < 0 && rets[i - 1] < 0)) sameSign++;
+  }
+  const hurstExponent = rets.length > 2 ? clamp(0.25 + (sameSign / (rets.length - 1)) * 0.55, 0.2, 0.85) : 0.5;
+  const hurstSig: StrategyFactor['signal'] =
+    hurstExponent >= 0.53 ? (slope >= 0 ? 'CALL' : 'PUT') : hurstExponent <= 0.41 ? (zScore > 0.8 ? 'PUT' : zScore < -0.8 ? 'CALL' : 'CAUTION') : 'NEUTRAL';
+
+  // 43. Kaufman Efficiency Ratio ER(10)
+  const erSlice = closes.slice(-11);
+  let pathSum = 0;
+  for (let i = 1; i < erSlice.length; i++) pathSum += Math.abs(erSlice[i] - erSlice[i - 1]);
+  const netDisp = erSlice.length > 1 ? Math.abs(erSlice[erSlice.length - 1] - erSlice[0]) : 0;
+  const kaufmanEr = pathSum > 0 ? clamp(netDisp / pathSum, 0, 1) : 0;
+  const erSig: StrategyFactor['signal'] = kaufmanEr >= 0.28 ? (erSlice[erSlice.length - 1] >= erSlice[0] ? 'CALL' : 'PUT') : 'CAUTION';
+
+  // 44. Choppiness Index CHOP(14)
+  const chSlice = candles.slice(-15);
+  let sumTr = 0;
+  for (let i = 1; i < chSlice.length; i++) {
+    sumTr += Math.max(
+      chSlice[i].high - chSlice[i].low,
+      Math.abs(chSlice[i].high - chSlice[i - 1].close),
+      Math.abs(chSlice[i].low - chSlice[i - 1].close),
+    );
+  }
+  const hh14 = Math.max(...chSlice.map((c) => c.high));
+  const ll14 = Math.min(...chSlice.map((c) => c.low));
+  const range14 = Math.max(1e-9, hh14 - ll14);
+  const choppinessIndex = clamp((100 * Math.log10(Math.max(1e-9, sumTr / range14))) / Math.log10(14), 0, 100);
+  const chopSig: StrategyFactor['signal'] = choppinessIndex > 61.8 ? 'CAUTION' : slope >= 0 ? 'CALL' : 'PUT';
+
+  // 45. Aroon(14)
+  const aroonWin = candles.slice(-15);
+  let highIdx = 0;
+  let lowIdx = 0;
+  for (let i = 1; i < aroonWin.length; i++) {
+    if (aroonWin[i].high >= aroonWin[highIdx].high) highIdx = i;
+    if (aroonWin[i].low <= aroonWin[lowIdx].low) lowIdx = i;
+  }
+  const aroonUp = (highIdx / Math.max(1, aroonWin.length - 1)) * 100;
+  const aroonDown = (lowIdx / Math.max(1, aroonWin.length - 1)) * 100;
+  const aroonSig: StrategyFactor['signal'] = aroonUp > aroonDown + 15 ? 'CALL' : aroonDown > aroonUp + 15 ? 'PUT' : 'NEUTRAL';
+
+  // 46. Vortex VI+(14) / VI-(14)
+  let vmPlus = 0;
+  let vmMinus = 0;
+  for (let i = 1; i < chSlice.length; i++) {
+    vmPlus += Math.abs(chSlice[i].high - chSlice[i - 1].low);
+    vmMinus += Math.abs(chSlice[i].low - chSlice[i - 1].high);
+  }
+  const viPlus = vmPlus / Math.max(1e-9, sumTr);
+  const viMinus = vmMinus / Math.max(1e-9, sumTr);
+  const viSig: StrategyFactor['signal'] = viPlus > viMinus + 0.05 ? 'CALL' : viMinus > viPlus + 0.05 ? 'PUT' : 'NEUTRAL';
+
+  // 47. Ulcer Index(14) Stability
+  const uSlice = closes.slice(-14);
+  let rollingMax = uSlice[0] ?? price;
+  let sqDrawdownSum = 0;
+  for (const v of uSlice) {
+    if (v > rollingMax) rollingMax = v;
+    const dd = rollingMax > 0 ? ((v - rollingMax) / rollingMax) * 100 : 0;
+    sqDrawdownSum += dd * dd;
+  }
+  const ulcer = Math.sqrt(sqDrawdownSum / Math.max(1, uSlice.length));
+  const ulcerSig: StrategyFactor['signal'] = ulcer > 0.35 ? 'CAUTION' : slope >= 0 ? 'CALL' : 'PUT';
+
+  // Aggregate quant bonus points
+  let quantBull = 0;
+  let quantBear = 0;
+  for (const sig of [kcSig, dcSig, squeezeSig, regSig, zSig, hurstSig, erSig, chopSig, aroonSig, viSig]) {
+    if (sig === 'CALL') quantBull += 1.2;
+    if (sig === 'PUT') quantBear += 1.2;
+  }
+
+  const factors: StrategyFactor[] = [
+    { id: 'keltner', name: '37. Keltner Channel', signal: kcSig, strength: kcSig === 'CALL' || kcSig === 'PUT' ? 78 : 44, summary: `EMA20 ${ema20.toFixed(precision)} ± 1.5 ATR` },
+    { id: 'donchian', name: '38. Donchian Channel (20)', signal: dcSig, strength: price > dcHigh || price < dcLow ? 90 : 72, summary: price > dcHigh ? '20-Bar High Breakout' : price < dcLow ? '20-Bar Low Breakdown' : `Mid ${dcMid.toFixed(precision)}` },
+    { id: 'ttm_squeeze', name: '39. TTM BB/KC Squeeze', signal: squeezeSig, strength: squeezeOn ? 35 : 78, summary: squeezeOn ? 'Compression Squeeze Active' : 'Vol Expansion Released' },
+    { id: 'linreg_r2', name: '40. LinReg Slope & R²', signal: regSig, strength: Math.round(linRegR2 * 100), summary: `R² ${(linRegR2 * 100).toFixed(0)}% · ${slope >= 0 ? 'Up' : 'Down'}` },
+    { id: 'zscore20', name: '41. Z-Score(20) Deviation', signal: zSig, strength: Math.round(clamp(78 - Math.abs(zScore) * 12, 30, 88)), summary: `Z ${zScore >= 0 ? '+' : ''}${zScore.toFixed(2)}σ` },
+    { id: 'hurst_regime', name: '42. Hurst Persistence', signal: hurstSig, strength: Math.round(hurstExponent * 100), summary: `H=${hurstExponent.toFixed(2)} (${hurstExponent >= 0.53 ? 'Trending' : hurstExponent <= 0.42 ? 'Mean-Rev' : 'Random'})` },
+    { id: 'kaufman_er', name: '43. Kaufman Efficiency (10)', signal: erSig, strength: Math.round(kaufmanEr * 100), summary: `ER ${(kaufmanEr * 100).toFixed(0)}% (${kaufmanEr >= 0.28 ? 'Clean' : 'Noisy'})` },
+    { id: 'choppiness', name: '44. Choppiness Index (14)', signal: chopSig, strength: Math.round(100 - choppinessIndex), summary: `CHOP ${choppinessIndex.toFixed(1)} (${choppinessIndex > 61.8 ? 'Chop' : choppinessIndex < 38.2 ? 'Trend' : 'Normal'})` },
+    { id: 'aroon14', name: '45. Aroon(14) Freshness', signal: aroonSig, strength: Math.round(Math.max(aroonUp, aroonDown)), summary: `Up ${aroonUp.toFixed(0)}% / Dn ${aroonDown.toFixed(0)}%` },
+    { id: 'vortex14', name: '46. Vortex VI+/VI-(14)', signal: viSig, strength: viSig === 'NEUTRAL' ? 46 : 78, summary: `VI+ ${viPlus.toFixed(2)} / VI- ${viMinus.toFixed(2)}` },
+    { id: 'ulcer14', name: '47. Ulcer Stability Index', signal: ulcerSig, strength: Math.round(clamp(90 - ulcer * 120, 35, 92)), summary: `Ulcer ${ulcer.toFixed(3)}%` },
+  ];
+
+  return {
+    factors,
+    choppinessIndex,
+    kaufmanEr,
+    hurstExponent,
+    linRegR2,
+    zScore,
+    quantBull: Math.round(quantBull),
+    quantBear: Math.round(quantBear),
+  };
+}
+
+// Strategy 48: Walk-Forward Self-Audit Backtest on last ~45 bars
+function runSelfAuditBacktest(candles: NxeCandle[], closes: number[], ema9Series: number[], ema21Series: number[], rsiSeries: number[]): {
+  factor: StrategyFactor;
+  winRatePct: number | null;
+  sampleCount: number;
+} {
+  if (candles.length < 55) {
+    return {
+      factor: { id: 'self_audit', name: '48. Self-Audit Backtest', signal: 'NEUTRAL', strength: 50, summary: 'Need 55+ bars' },
+      winRatePct: null,
+      sampleCount: 0,
+    };
+  }
+  const start = Math.max(25, candles.length - 48);
+  let wins = 0;
+  let total = 0;
+  let bullWins = 0;
+  let bullTotal = 0;
+  let bearWins = 0;
+  let bearTotal = 0;
+
+  for (let i = start; i < candles.length - 2; i++) {
+    const e9 = ema9Series[i];
+    const e21 = ema21Series[i];
+    const r = rsiSeries[i];
+    const cur = candles[i];
+    const next = candles[i + 1];
+    if (e9 > e21 && r >= 50 && r <= 72 && cur.close > e9) {
+      total++;
+      bullTotal++;
+      if (next.close > next.open) {
+        wins++;
+        bullWins++;
+      }
+    } else if (e9 < e21 && r <= 50 && r >= 28 && cur.close < e9) {
+      total++;
+      bearTotal++;
+      if (next.close < next.open) {
+        wins++;
+        bearWins++;
+      }
+    }
+  }
+
+  const winRatePct = total >= 4 ? Math.round((wins / total) * 100) : null;
+  const e9Now = ema9Series[ema9Series.length - 1] ?? closes[closes.length - 1];
+  const e21Now = ema21Series[ema21Series.length - 1] ?? closes[closes.length - 1];
+  const signal: StrategyFactor['signal'] =
+    winRatePct !== null && winRatePct < 42
+      ? 'CAUTION'
+      : e9Now > e21Now && (bullTotal < 3 || bullWins / Math.max(1, bullTotal) >= 0.5)
+        ? 'CALL'
+        : e9Now < e21Now && (bearTotal < 3 || bearWins / Math.max(1, bearTotal) >= 0.5)
+          ? 'PUT'
+          : 'NEUTRAL';
+
+  return {
+    factor: {
+      id: 'self_audit',
+      name: '48. Walk-Forward Self-Audit',
+      signal,
+      strength: winRatePct !== null ? winRatePct : 55,
+      summary: winRatePct !== null ? `${wins}/${total} recent setups won (${winRatePct}%)` : `${total} samples (warming)`,
+    },
+    winRatePct,
+    sampleCount: total,
+  };
+}
+
+// Strategies 49-60: SMC, Price Action Micro-Structure & OTC Algorithm Guards
+function computeOtcAndSmcMicroStrategies(params: {
+  candles: NxeCandle[];
+  price: number;
+  precision: number;
+  atr14: number;
+  ema9: number;
+  ema21: number;
+  srFib: ReturnType<typeof analyzeMarketStructureAndFib>;
+  pattern: ReturnType<typeof detectPatterns>;
+  psych: ReturnType<typeof analyzePsychology>;
+}): {
+  factors: StrategyFactor[];
+  otcTrapRisk: 'LOW' | 'MEDIUM' | 'HIGH';
+  otcBullPenalty: number;
+  otcBearPenalty: number;
+  otcSniperBullBonus: number;
+  otcSniperBearBonus: number;
+  microDojiCount: number;
+  otcFlatChop: boolean;
+} {
+  const { candles, price, precision, atr14, ema9, ema21, srFib, pattern, psych } = params;
+  const safeAtr = Math.max(atr14, price * 0.0002);
+  const c0 = candles[candles.length - 1];
+  const c1 = candles[candles.length - 2];
+  const c2 = candles[candles.length - 3];
+
+  // 49. Classic Pivot Points (P/R1/S1) from last 24 bars
+  const pSlice = candles.slice(-26, -2);
+  const pH = pSlice.length > 0 ? Math.max(...pSlice.map((c) => c.high)) : price;
+  const pL = pSlice.length > 0 ? Math.min(...pSlice.map((c) => c.low)) : price;
+  const pC = pSlice.length > 0 ? pSlice[pSlice.length - 1].close : price;
+  const pivot = (pH + pL + pC) / 3;
+  const r1 = 2 * pivot - pL;
+  const s1 = 2 * pivot - pH;
+  const pivSig: StrategyFactor['signal'] =
+    price > pivot && price < r1 - safeAtr * 0.2 ? 'CALL' : price < pivot && price > s1 + safeAtr * 0.2 ? 'PUT' : price >= r1 - safeAtr * 0.2 ? 'PUT' : price <= s1 + safeAtr * 0.2 ? 'CALL' : 'NEUTRAL';
+
+  // 50. SMC Institutional Order Block (OB) Re-Test
+  let obBull = false;
+  let obBear = false;
+  for (let i = Math.max(1, candles.length - 20); i < candles.length - 2; i++) {
+    const ob = candles[i];
+    const imp = candles[i + 1];
+    const impBody = Math.abs(imp.close - imp.open);
+    if (ob.close < ob.open && imp.close > imp.open && impBody > safeAtr * 1.15 && price >= ob.low && price <= ob.high) {
+      obBull = true;
+    }
+    if (ob.close > ob.open && imp.close < imp.open && impBody > safeAtr * 1.15 && price >= ob.low && price <= ob.high) {
+      obBear = true;
+    }
+  }
+  const obSig: StrategyFactor['signal'] = obBull && !obBear ? 'CALL' : obBear && !obBull ? 'PUT' : 'NEUTRAL';
+
+  // 51. Equal Highs / Equal Lows (EQH/EQL) Liquidity Pool
+  let eqh = false;
+  let eql = false;
+  const sh = srFib.swingHighs;
+  const sl = srFib.swingLows;
+  if (sh.length >= 2 && Math.abs(sh[sh.length - 1].val - sh[sh.length - 2].val) <= safeAtr * 0.22) eqh = true;
+  if (sl.length >= 2 && Math.abs(sl[sl.length - 1].val - sl[sl.length - 2].val) <= safeAtr * 0.22) eql = true;
+  const eqSig: StrategyFactor['signal'] =
+    eqh && c0 && price >= sh[sh.length - 1].val - safeAtr * 0.5 && c0.close < c0.open
+      ? 'PUT'
+      : eql && c0 && price <= sl[sl.length - 1].val + safeAtr * 0.5 && c0.close > c0.open
+        ? 'CALL'
+        : 'NEUTRAL';
+
+  // 52. Breaker Block / Role-Reversal Flip Zone
+  const breakerBull = srFib.structure === 'BOS_BULLISH' && srFib.support !== null && price >= srFib.support;
+  const breakerBear = srFib.structure === 'BOS_BEARISH' && srFib.resistance !== null && price <= srFib.resistance;
+  const breakerSig: StrategyFactor['signal'] = breakerBull ? 'CALL' : breakerBear ? 'PUT' : 'NEUTRAL';
+
+  // 53. Pin Bar + S/R Confluence Sniper
+  const pinLabel = pattern.label.toLowerCase();
+  const nearSup = srFib.support !== null && Math.abs(price - srFib.support) <= safeAtr * 0.85;
+  const nearRes = srFib.resistance !== null && Math.abs(srFib.resistance - price) <= safeAtr * 0.85;
+  const pinSrSig: StrategyFactor['signal'] =
+    (pinLabel.includes('hammer') || pinLabel.includes('pin bar')) && nearSup
+      ? 'CALL'
+      : pinLabel.includes('shooting star') && nearRes
+        ? 'PUT'
+        : 'NEUTRAL';
+
+  // 54. Engulfing + EMA Dynamic Bounce
+  const engBull = pinLabel.includes('bullish engulfing') && c1 && c1.low <= Math.max(ema9, ema21) + safeAtr * 0.4;
+  const engBear = pinLabel.includes('bearish engulfing') && c1 && c1.high >= Math.min(ema9, ema21) - safeAtr * 0.4;
+  const engSig: StrategyFactor['signal'] = engBull ? 'CALL' : engBear ? 'PUT' : 'NEUTRAL';
+
+  // 55. Multi-Bar Reversal Sequence
+  const revSeqSig: StrategyFactor['signal'] =
+    pinLabel.includes('morning star') || pinLabel.includes('piercing')
+      ? 'CALL'
+      : pinLabel.includes('evening star') || pinLabel.includes('dark cloud')
+        ? 'PUT'
+        : 'NEUTRAL';
+
+  // 56. Marubozu Body-Dominance Conviction
+  const b0 = c0 ? Math.abs(c0.close - c0.open) : 0;
+  const r0 = c0 ? Math.max(1e-9, c0.high - c0.low) : 1;
+  const domRatio = b0 / r0;
+  const maruSig: StrategyFactor['signal'] =
+    c0 && domRatio >= 0.62 ? (c0.close > c0.open ? 'CALL' : 'PUT') : 'NEUTRAL';
+
+  // 57. Multi-Bar Wick Absorption (Last 3 Candles)
+  const w3 = candles.slice(-3);
+  let sumLowerWick = 0;
+  let sumUpperWick = 0;
+  for (const c of w3) {
+    sumLowerWick += Math.min(c.open, c.close) - c.low;
+    sumUpperWick += c.high - Math.max(c.open, c.close);
+  }
+  const wickAbsSig: StrategyFactor['signal'] =
+    sumLowerWick > sumUpperWick * 1.45 ? 'CALL' : sumUpperWick > sumLowerWick * 1.45 ? 'PUT' : 'NEUTRAL';
+
+  // 58. OTC Streak Exhaustion & Snap-Back Guard
+  const last6 = candles.slice(-6);
+  let bullStreak = 0;
+  let bearStreak = 0;
+  for (let i = last6.length - 1; i >= 0; i--) {
+    if (last6[i].close > last6[i].open && bearStreak === 0) bullStreak++;
+    else if (last6[i].close < last6[i].open && bullStreak === 0) bearStreak++;
+    else break;
+  }
+  let otcBullPenalty = 0;
+  let otcBearPenalty = 0;
+  let otcSniperBullBonus = 0;
+  let otcSniperBearBonus = 0;
+
+  let streakSig: StrategyFactor['signal'] = 'NEUTRAL';
+  if (bullStreak >= 4) {
+    streakSig = 'CAUTION';
+    otcBullPenalty += bullStreak >= 5 ? 9 : 5;
+  } else if (bearStreak >= 4) {
+    streakSig = 'CAUTION';
+    otcBearPenalty += bearStreak >= 5 ? 9 : 5;
+  } else if (c0 && c1 && c2) {
+    streakSig = c0.close > c0.open ? 'CALL' : c0.close < c0.open ? 'PUT' : 'NEUTRAL';
+  }
+
+  // 59. OTC Flat-Staircase & Micro-Doji Manipulation Guard
+  let microDojiCount = 0;
+  for (const c of last6) {
+    const r = Math.max(1e-9, c.high - c.low);
+    const b = Math.abs(c.close - c.open);
+    if (b / r < 0.16 || r < safeAtr * 0.22) microDojiCount++;
+  }
+  const otcFlatChop = microDojiCount >= 4;
+  if (otcFlatChop) {
+    otcBullPenalty += 8;
+    otcBearPenalty += 8;
+  }
+  const dojiGuardSig: StrategyFactor['signal'] = otcFlatChop ? 'CAUTION' : c0 && c0.close > c0.open ? 'CALL' : c0 && c0.close < c0.open ? 'PUT' : 'NEUTRAL';
+
+  // 60. Round-Number (.000 / .500) Stop-Hunt Sniper
+  let roundSig: StrategyFactor['signal'] = 'NEUTRAL';
+  if (psych.nearRoundLevel && c0) {
+    const lWick = Math.min(c0.open, c0.close) - c0.low;
+    const uWick = c0.high - Math.max(c0.open, c0.close);
+    if (c0.low <= psych.roundPrice && c0.close > psych.roundPrice && lWick > uWick) {
+      roundSig = 'CALL';
+      otcSniperBullBonus += 4;
+    } else if (c0.high >= psych.roundPrice && c0.close < psych.roundPrice && uWick > lWick) {
+      roundSig = 'PUT';
+      otcSniperBearBonus += 4;
+    } else {
+      roundSig = 'CAUTION';
+    }
+  }
+
+  if (obSig === 'CALL') otcSniperBullBonus += 3;
+  if (obSig === 'PUT') otcSniperBearBonus += 3;
+  if (pinSrSig === 'CALL') otcSniperBullBonus += 3;
+  if (pinSrSig === 'PUT') otcSniperBearBonus += 3;
+
+  const trapPoints = (otcFlatChop ? 2 : 0) + (bullStreak >= 4 || bearStreak >= 4 ? 1 : 0) + (psych.nearRoundLevel && roundSig === 'CAUTION' ? 1 : 0);
+  const otcTrapRisk: 'LOW' | 'MEDIUM' | 'HIGH' = trapPoints >= 2 ? 'HIGH' : trapPoints === 1 ? 'MEDIUM' : 'LOW';
+
+  const factors: StrategyFactor[] = [
+    { id: 'pivot_points', name: '49. Classic Pivot (P/R1/S1)', signal: pivSig, strength: pivSig === 'NEUTRAL' ? 45 : 76, summary: `Pivot ${pivot.toFixed(precision)}` },
+    { id: 'smc_order_block', name: '50. SMC Order Block Retest', signal: obSig, strength: obSig === 'NEUTRAL' ? 42 : 90, summary: obSig === 'CALL' ? 'Bullish Demand OB' : obSig === 'PUT' ? 'Bearish Supply OB' : 'No Active OB Touch' },
+    { id: 'eqh_eql', name: '51. EQH / EQL Liquidity Pool', signal: eqSig, strength: eqSig === 'NEUTRAL' ? 42 : 86, summary: eqh ? 'Equal Highs Rejection' : eql ? 'Equal Lows Bounce' : 'No Double Pool' },
+    { id: 'breaker_block', name: '52. Breaker Flip Zone', signal: breakerSig, strength: breakerSig === 'NEUTRAL' ? 44 : 84, summary: breakerBull ? 'Resistance→Support Flip' : breakerBear ? 'Support→Resistance Flip' : 'Inside Structure' },
+    { id: 'pin_sr_sniper', name: '53. Pin Bar + S/R Sniper', signal: pinSrSig, strength: pinSrSig === 'NEUTRAL' ? 44 : 92, summary: pinSrSig === 'NEUTRAL' ? 'Awaiting S/R Pin' : 'Wick Rejection @ Key S/R' },
+    { id: 'engulf_ema', name: '54. Engulfing + EMA Bounce', signal: engSig, strength: engSig === 'NEUTRAL' ? 45 : 89, summary: engSig === 'NEUTRAL' ? 'No EMA Engulfing' : 'Engulfing Off Dynamic EMA' },
+    { id: 'rev_sequence', name: '55. Star / Piercing Reversal', signal: revSeqSig, strength: revSeqSig === 'NEUTRAL' ? 42 : 85, summary: revSeqSig === 'NEUTRAL' ? 'Standard Transition' : pattern.label },
+    { id: 'marubozu_conv', name: '56. Marubozu Body Conviction', signal: maruSig, strength: Math.round(domRatio * 100), summary: `Body ${(domRatio * 100).toFixed(0)}% of Range` },
+    { id: 'wick_absorption', name: '57. 3-Bar Wick Absorption', signal: wickAbsSig, strength: wickAbsSig === 'NEUTRAL' ? 46 : 80, summary: wickAbsSig === 'CALL' ? 'Lower Wick Demand' : wickAbsSig === 'PUT' ? 'Upper Wick Supply' : 'Balanced Wicks' },
+    { id: 'otc_streak_guard', name: '58. OTC Streak Snap-Back Guard', signal: streakSig, strength: bullStreak >= 4 || bearStreak >= 4 ? 25 : 78, summary: bullStreak >= 4 ? `${bullStreak} Green Exhaustion` : bearStreak >= 4 ? `${bearStreak} Red Exhaustion` : 'Healthy Candle Cadence' },
+    { id: 'otc_micro_doji', name: '59. OTC Flat/Doji Trap Guard', signal: dojiGuardSig, strength: otcFlatChop ? 20 : 82, summary: `${microDojiCount}/6 micro-dojis (${otcFlatChop ? 'Trap Chop' : 'Clean'})` },
+    { id: 'round_stop_hunt', name: '60. Round-Number Stop Hunt', signal: roundSig, strength: roundSig === 'CALL' || roundSig === 'PUT' ? 91 : roundSig === 'CAUTION' ? 35 : 60, summary: psych.nearRoundLevel ? `@ ${psych.roundPrice.toFixed(precision)}` : 'Clear of Round Barrier' },
+  ];
+
+  return {
+    factors,
+    otcTrapRisk,
+    otcBullPenalty,
+    otcBearPenalty,
+    otcSniperBullBonus,
+    otcSniperBearBonus,
+    microDojiCount,
+    otcFlatChop,
+  };
+}
+
 export function analyzeMarketCandles(params: {
   market: NxeMarket;
   candles: NxeCandle[];
@@ -982,12 +1838,12 @@ export function analyzeMarketCandles(params: {
   tfSec: number;
   config: ScannerConfigRow;
   higherTfCandles?: NxeCandle[];
+  cooldownLossAtMs?: number;
 }): MarketAnalysisDiagnostics {
-  const { market, candles, precision, currentPrice, tfSec, config, higherTfCandles } = params;
+  const { market, candles, precision, currentPrice, tfSec, config, higherTfCandles, cooldownLossAtMs } = params;
   const tfLabel = formatTimeframeLabel(tfSec);
   const nowSec = Math.floor(Date.now() / 1000);
 
-  // Trigger async background calendar refresh if stale so Fundamental Analysis stays warm
   warmEconomicCalendarCache();
 
   // 1. Data Completeness
@@ -1025,7 +1881,7 @@ export function analyzeMarketCandles(params: {
 
   const price = currentPrice > 0 ? currentPrice : latestCandle?.close ?? 0;
 
-  // 3. Moving Average Ribbon (EMA9, EMA21, EMA50) + ADX(14) Trend Strength
+  // 3. Moving Average Ribbon (EMA9, EMA21, EMA50) + ADX(14)
   const closes = candles.map((c) => c.close);
   const ema9Series = computeEmaSeries(closes, 9);
   const ema21Series = computeEmaSeries(closes, 21);
@@ -1060,15 +1916,14 @@ export function analyzeMarketCandles(params: {
   if (price > ema9 && ema21 > ema21Prev) trendBull += 4;
   if (price < ema9 && ema21 < ema21Prev) trendBear += 4;
 
-  // ADX Directional Strength Boost
   if (adxInfo.adx >= 20) {
     if (adxInfo.plusDi > adxInfo.minusDi + 3) trendBull += 4;
     else if (adxInfo.minusDi > adxInfo.plusDi + 3) trendBear += 4;
   }
 
-  // 4. Multi-Timeframe (MTF) Analysis (provided HTF or synthesized 3x HTF)
-  const effectiveHtf =
-    higherTfCandles && higherTfCandles.length >= 20 ? higherTfCandles : synthesizeHigherTimeframe(candles, 3);
+  // 4. Multi-Timeframe (MTF) Analysis (Real HTF preferred, else synthesized 3x)
+  const mtfConfirmed = Boolean(higherTfCandles && higherTfCandles.length >= 20);
+  const effectiveHtf = mtfConfirmed ? higherTfCandles! : synthesizeHigherTimeframe(candles, 3);
   let mtfTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
   if (effectiveHtf.length >= 12) {
     const hCloses = effectiveHtf.map((c) => c.close);
@@ -1076,12 +1931,13 @@ export function analyzeMarketCandles(params: {
     const hEma21 = computeEmaSeries(hCloses, 21);
     const h9 = hEma9[hEma9.length - 1];
     const h21 = hEma21[hEma21.length - 1];
-    if (h9 > h21) {
+    const hLast = effectiveHtf[effectiveHtf.length - 1];
+    if (h9 > h21 && hLast.close >= h21) {
       mtfTrend = 'BULLISH';
-      trendBull += 4;
-    } else if (h9 < h21) {
+      trendBull += mtfConfirmed ? 5 : 4;
+    } else if (h9 < h21 && hLast.close <= h21) {
       mtfTrend = 'BEARISH';
-      trendBear += 4;
+      trendBear += mtfConfirmed ? 5 : 4;
     }
   }
   trendBull = Math.min(25, trendBull);
@@ -1103,7 +1959,6 @@ export function analyzeMarketCandles(params: {
 
   let momBull = 0;
   let momBear = 0;
-
   if (rsi14 >= 50 && rsi14 <= 72) momBull += 8;
   else if (rsi14 > 72 && rsi14 <= 78) momBull += 4;
   else if (rsi14 <= 50 && rsi14 >= 28) momBear += 8;
@@ -1174,7 +2029,7 @@ export function analyzeMarketCandles(params: {
   const srTotalBull = Math.min(20, srFib.srBull + srFib.structBull + srFib.fibBull + bbBull);
   const srTotalBear = Math.min(20, srFib.srBear + srFib.structBear + srFib.fibBear + bbBear);
 
-  // 9. Volume Analysis + Market Psychology + Fundamental News Bias
+  // 9. Volume + Psychology + Fundamental
   const volProxy = analyzeVolumeProxy(candles);
   const psych = analyzePsychology(candles, price, precision, rsi14, atr14);
   const fundamental = getFundamentalAssessment(market.symbol, market.marketType);
@@ -1190,33 +2045,72 @@ export function analyzeMarketCandles(params: {
       Math.round(volBaseScore * 0.65),
   );
 
-  // 9.5 Strategies 16-20: Institutional VWAP, SMC Liquidity Sweep/FVG, EMA Pullback Sniper, CCI+%R, Heikin-Ashi Flow
+  // 9.5 Strategies 16-20
   const vwapRes = analyzeVwapAnchor(candles, price, atr14);
   const smcRes = detectLiquiditySweepAndFvg(candles, atr14);
   const sniperRes = analyzeEmaPullbackSniper(candles, ema9, ema21, ema50, atr14);
   const cciWrRes = computeCciAndWilliamsR(candles);
   const haRes = analyzeHeikinAshiFlow(candles);
+  const instBull = Math.min(14, Math.round((vwapRes.bullPoints + smcRes.bullPoints + sniperRes.bullPoints + cciWrRes.bullPoints + haRes.bullPoints) * 0.78));
+  const instBear = Math.min(14, Math.round((vwapRes.bearPoints + smcRes.bearPoints + sniperRes.bearPoints + cciWrRes.bearPoints + haRes.bearPoints) * 0.78));
 
-  const instBull = Math.min(18, vwapRes.bullPoints + smcRes.bullPoints + sniperRes.bullPoints + cciWrRes.bullPoints + haRes.bullPoints);
-  const instBear = Math.min(18, vwapRes.bearPoints + smcRes.bearPoints + sniperRes.bearPoints + cciWrRes.bearPoints + haRes.bearPoints);
+  // 9.7 Strategies 21-60
+  const f21 = computeIchimoku(candles, price);
+  const f22 = computeSupertrend(candles);
+  const f23 = computePsar(candles);
+  const f24 = computeMacroEmaStrategy(closes, price);
+  const f25 = computeStochRsiFactor(rsiSeries);
+  const f26 = computeMfiProxyFactor(candles);
+  const f27 = computeMultiRocFactor(closes, price);
+  const f28 = computeAwesomeOscillator(candles);
+  const f29 = computeTrixFactor(closes);
+  const f30 = computeUltimateOscillator(candles);
+  const f31 = computeCmoFactor(closes);
+  const f32 = computeKdjFactor(candles);
+  const f33 = computeMacdAccelerationFactor(macd);
+  const f34 = computeFisherTransform(candles);
+  const f35 = computeDpoFactor(closes);
+  const f36 = computeRviFactor(candles);
 
-  // Trend + Momentum + Institutional alignment calibration bonus
-  const bullAlignmentBonus = trendBull >= 10 && momBull >= 10 && instBull >= 6 ? 4 : 0;
-  const bearAlignmentBonus = trendBear >= 10 && momBear >= 10 && instBear >= 6 ? 4 : 0;
+  const quantStats = computeQuantChannelAndStatStrategies({
+    candles,
+    closes,
+    price,
+    atr14,
+    bbUpper,
+    bbLower,
+    bbMean,
+    bbStd,
+    bbPercentB,
+    precision,
+  });
 
-  const bullRaw = trendBull + patternBull + momBull + srTotalBull + Math.min(15, volPsychFundBull) + instBull + bullAlignmentBonus;
-  const bearRaw = trendBear + patternBear + momBear + srTotalBear + Math.min(15, volPsychFundBear) + instBear + bearAlignmentBonus;
+  const selfAudit = runSelfAuditBacktest(candles, closes, ema9Series, ema21Series, rsiSeries);
+  const otcMicro = computeOtcAndSmcMicroStrategies({
+    candles,
+    price,
+    precision,
+    atr14,
+    ema9,
+    ema21,
+    srFib,
+    pattern,
+    psych,
+  });
 
-  const payoutPenalty = market.payout < config.min_payout ? Math.min(20, (config.min_payout - market.payout) * 1.5) : 0;
-  const qualityPenalty = (!fresh ? 25 : 0) + (!completenessValid ? 25 : 0) + (fundamental.highImpactWindow ? 18 : 0);
+  const strategies21to60 = [
+    f21, f22, f23, f24, f25, f26, f27, f28, f29, f30, f31, f32, f33, f34, f35, f36,
+    ...quantStats.factors,
+    selfAudit.factor,
+    ...otcMicro.factors,
+  ];
 
-  // 10. Anti-Exhaustion, 3-Bar Pullback, Counter-Wick Trap, S/R Wall & Chop Accuracy Filters
+  // 10. Anti-Exhaustion, Wick Trap, S/R Wall, Chop & OTC-Algorithm Accuracy Filters
   const c0 = candles[candles.length - 1];
   const c1 = candles[candles.length - 2];
   const c2 = candles[candles.length - 3];
-  let bullTrapPenalty = 0;
-  let bearTrapPenalty = 0;
-  const accuracyNotes: string[] = [];
+  let bullTrapPenalty = otcMicro.otcBullPenalty;
+  let bearTrapPenalty = otcMicro.otcBearPenalty;
 
   if (c0 && c1 && atr14 > 0) {
     const r0 = Math.max(1e-9, c0.high - c0.low);
@@ -1228,129 +2122,121 @@ export function analyzeMarketCandles(params: {
     const uWick1 = c1.high - Math.max(c1.open, c1.close);
     const lWick1 = Math.min(c1.open, c1.close) - c1.low;
 
-    // Upper-wick rejection or oversized green spike hurts CALL continuation
-    if (
-      (c0.close > c0.open && b0 > atr14 * 2.15) ||
-      uWick0 > Math.max(b0 * 1.4, r0 * 0.48) ||
-      uWick1 > Math.max(b1 * 1.5, r1 * 0.5)
-    ) {
+    if ((c0.close > c0.open && b0 > atr14 * 2.15) || uWick0 > Math.max(b0 * 1.4, r0 * 0.48) || uWick1 > Math.max(b1 * 1.5, r1 * 0.5)) {
       bullTrapPenalty += 8;
-      accuracyNotes.push('Upper-wick/exhaustion guard (-CALL)');
     }
-
-    // Lower-wick rejection or oversized red spike hurts PUT continuation
-    if (
-      (c0.close < c0.open && b0 > atr14 * 2.15) ||
-      lWick0 > Math.max(b0 * 1.4, r0 * 0.48) ||
-      lWick1 > Math.max(b1 * 1.5, r1 * 0.5)
-    ) {
+    if ((c0.close < c0.open && b0 > atr14 * 2.15) || lWick0 > Math.max(b0 * 1.4, r0 * 0.48) || lWick1 > Math.max(b1 * 1.5, r1 * 0.5)) {
       bearTrapPenalty += 8;
-      accuracyNotes.push('Lower-wick/exhaustion guard (-PUT)');
     }
 
-    // 3-candle same-direction exhaustion & overextension pullback guard (prevents 4th-bar bounce losses)
     if (c2) {
       const threeBull = c0.close > c0.open && c1.close > c1.open && c2.close > c2.open;
       const threeBear = c0.close < c0.open && c1.close < c1.open && c2.close < c2.open;
       if (threeBull && (price > ema9 + atr14 * 0.85 || (b0 < b1 * 0.72 && rsi14 >= 60))) {
         bullTrapPenalty += 7;
-        accuracyNotes.push('3-bar bullish extension pullback guard (-CALL)');
       }
       if (threeBear && (price < ema9 - atr14 * 0.85 || (b0 < b1 * 0.72 && rsi14 <= 40))) {
         bearTrapPenalty += 7;
-        accuracyNotes.push('3-bar bearish extension bounce guard (-PUT)');
       }
     }
   }
 
-  // S/R wall + structure guard: avoid shorting directly into multi-touch support or buying directly into resistance
   const srLower = srFib.srContext.toLowerCase();
   if (srLower.includes('support') && !srLower.includes('bearish bos')) {
-    if (srFib.structure === 'UPTREND_HH_HL') {
-      bearTrapPenalty += 9;
-    } else if (srLower.includes('multi-touch support')) {
-      bearTrapPenalty += 6;
-    }
+    if (srFib.structure === 'UPTREND_HH_HL') bearTrapPenalty += 9;
+    else if (srLower.includes('multi-touch support')) bearTrapPenalty += 6;
   }
   if (srLower.includes('resistance') && !srLower.includes('bullish bos')) {
-    if (srFib.structure === 'DOWNTREND_LH_LL') {
-      bullTrapPenalty += 9;
-    } else if (srLower.includes('multi-touch resistance')) {
-      bullTrapPenalty += 6;
+    if (srFib.structure === 'DOWNTREND_LH_LL') bullTrapPenalty += 9;
+    else if (srLower.includes('multi-touch resistance')) bullTrapPenalty += 6;
+  }
+
+  const emaTangled = atr14 > 0 && Math.abs(ema9 - ema21) < atr14 * 0.11 && adxInfo.adx < 17;
+  const chopPenalty = (emaTangled ? 7 : 0) + (quantStats.choppinessIndex > 64 && quantStats.kaufmanEr < 0.2 ? 6 : 0);
+
+  if (mtfTrend === 'BEARISH' && ema21 < ema50 && rsiDivergence !== 'BULLISH') {
+    bullTrapPenalty += mtfConfirmed ? 8 : 6;
+  }
+  if (mtfTrend === 'BULLISH' && ema21 > ema50 && rsiDivergence !== 'BEARISH') {
+    bearTrapPenalty += mtfConfirmed ? 8 : 6;
+  }
+
+  if (selfAudit.winRatePct !== null && selfAudit.winRatePct < 42) {
+    bullTrapPenalty += 5;
+    bearTrapPenalty += 5;
+  }
+
+  // Score fusion across all 60 strategies
+  let bullExtraVotes = 0;
+  let bearExtraVotes = 0;
+  let callVotesRaw = 0;
+  let putVotesRaw = 0;
+  for (const s of strategies21to60) {
+    if (s.signal === 'CALL') {
+      bullExtraVotes += s.strength >= 84 ? 1.25 : 0.9;
+      callVotesRaw++;
+    } else if (s.signal === 'PUT') {
+      bearExtraVotes += s.strength >= 84 ? 1.25 : 0.9;
+      putVotesRaw++;
     }
   }
 
-  // Tangled sideways chop guard
-  const emaTangled = atr14 > 0 && Math.abs(ema9 - ema21) < atr14 * 0.11 && adxInfo.adx < 17;
-  const chopPenalty = emaTangled ? 7 : 0;
+  const oscQuantBull = Math.min(16, Math.round(bullExtraVotes * 0.55 + otcMicro.otcSniperBullBonus));
+  const oscQuantBear = Math.min(16, Math.round(bearExtraVotes * 0.55 + otcMicro.otcSniperBearBonus));
 
-  // Counter-HTF guard unless backed by strong RSI Divergence
-  if (mtfTrend === 'BEARISH' && ema21 < ema50 && rsiDivergence !== 'BULLISH') {
-    bullTrapPenalty += 6;
-  }
-  if (mtfTrend === 'BULLISH' && ema21 > ema50 && rsiDivergence !== 'BEARISH') {
-    bearTrapPenalty += 6;
-  }
+  const bullAlignmentBonus = trendBull >= 10 && momBull >= 8 && instBull >= 4 && oscQuantBull >= 6 ? 5 : 0;
+  const bearAlignmentBonus = trendBear >= 10 && momBear >= 8 && instBear >= 4 && oscQuantBear >= 6 ? 5 : 0;
+  const extraConsensusBull = callVotesRaw >= 18 && callVotesRaw > putVotesRaw * 1.8 ? 6 : callVotesRaw >= 13 && callVotesRaw > putVotesRaw * 1.4 ? 3 : 0;
+  const extraConsensusBear = putVotesRaw >= 18 && putVotesRaw > callVotesRaw * 1.8 ? 6 : putVotesRaw >= 13 && putVotesRaw > callVotesRaw * 1.4 ? 3 : 0;
+  const selfAuditBoost = selfAudit.winRatePct !== null && selfAudit.winRatePct >= 62 ? 3 : 0;
 
-  const bullScore = Math.max(0, Math.min(100, Math.round(bullRaw - payoutPenalty - qualityPenalty - bullTrapPenalty - chopPenalty)));
-  const bearScore = Math.max(0, Math.min(100, Math.round(bearRaw - payoutPenalty - qualityPenalty - bearTrapPenalty - chopPenalty)));
+  const bullRaw =
+    trendBull +
+    patternBull +
+    momBull +
+    srTotalBull +
+    Math.min(15, volPsychFundBull) +
+    instBull +
+    oscQuantBull +
+    bullAlignmentBonus +
+    extraConsensusBull +
+    selfAuditBoost;
+
+  const bearRaw =
+    trendBear +
+    patternBear +
+    momBear +
+    srTotalBear +
+    Math.min(15, volPsychFundBear) +
+    instBear +
+    oscQuantBear +
+    bearAlignmentBonus +
+    extraConsensusBear +
+    selfAuditBoost;
+
+  const payoutPenalty = market.payout < config.min_payout ? Math.min(20, (config.min_payout - market.payout) * 1.5) : 0;
+  const qualityPenalty = (!fresh ? 25 : 0) + (!completenessValid ? 25 : 0) + (fundamental.highImpactWindow ? 18 : 0);
+
+  const bullScore = Math.max(0, Math.min(99, Math.round(bullRaw - payoutPenalty - qualityPenalty - bullTrapPenalty - chopPenalty)));
+  const bearScore = Math.max(0, Math.min(99, Math.round(bearRaw - payoutPenalty - qualityPenalty - bearTrapPenalty - chopPenalty)));
 
   const directionalMargin = Math.abs(bullScore - bearScore);
-  const direction: SignalDirection | 'NEUTRAL' =
-    directionalMargin < 8 ? 'NEUTRAL' : bullScore > bearScore ? 'CALL' : 'PUT';
+  const otcStrictActive = (config.otc_strict_mode ?? 1) === 1 && market.marketType === 'OTC';
+  const minMarginReq = otcStrictActive ? 12 : 8;
+  const preliminaryDir: SignalDirection | 'NEUTRAL' =
+    directionalMargin < minMarginReq ? 'NEUTRAL' : bullScore > bearScore ? 'CALL' : 'PUT';
 
   const bestScore = Math.max(bullScore, bearScore);
-  const isCall = direction === 'CALL';
+  const isCall = preliminaryDir === 'CALL';
 
-  const breakdown = {
-    trendScore: isCall ? trendBull : trendBear,
-    patternScore: isCall ? patternBull : patternBear,
-    momentumScore: isCall ? momBull : momBear,
-    supportResistanceScore: isCall ? srTotalBull : srTotalBear,
-    volatilityScore: Math.min(15, isCall ? volPsychFundBull : volPsychFundBear),
-    payoutPenalty: Math.round(payoutPenalty),
-    qualityPenalty: qualityPenalty + chopPenalty + (isCall ? bullTrapPenalty : bearTrapPenalty),
-  };
-
-  // Quality Gates
-  const rejectionReasons: string[] = [];
-  if (!fresh) rejectionReasons.push(`Stale market data (${lagSeconds}s lag > ${maxAllowedLag}s limit)`);
-  if (!completenessValid) {
-    rejectionReasons.push(`Incomplete candle history (${candles.length}/${config.min_candles} bars, ${completenessPct}% valid)`);
-  }
-  if (fundamental.highImpactWindow) {
-    rejectionReasons.push(`High-impact news blackout: ${fundamental.summary}`);
-  }
-  if (market.payout < config.min_payout) {
-    rejectionReasons.push(`Payout ${market.payout}% below ${config.min_payout}% minimum`);
-  }
-  if (direction === 'NEUTRAL') {
-    rejectionReasons.push(`Directional conflict (CALL ${bullScore} vs PUT ${bearScore})`);
-  }
-  if (bestScore < config.min_score) {
-    rejectionReasons.push(`Calibrated score ${bestScore} below ${config.min_score} threshold`);
-  }
-  if (atrRatio > 2.8) {
-    rejectionReasons.push(`Excessive volatility spike (ATR ratio ${atrRatio.toFixed(2)}x)`);
-  }
-  if (volatilityRegime === 'DEAD_FLAT') {
-    rejectionReasons.push('Dead-flat low volatility chop detected');
-  }
-  if (emaTangled) {
-    rejectionReasons.push('Sideways EMA tangle chop filtered for higher accuracy');
-  }
-
-  const qualified = rejectionReasons.length === 0;
-  const category: SignalCategory = bestScore >= config.sure_shot_min_score ? 'SURE_SHOT' : 'STANDARD';
-
-  // Full 20-Strategy A-to-Z Diagnostic Matrix
-  const strategyMatrix: StrategyFactor[] = [
+  // Assemble Strategy 1-20 rows + Strategy 21-60 rows = Full 60-Strategy Matrix
+  const strategies1to20: StrategyFactor[] = [
     {
       id: 'technical',
-      name: '1. Technical Confluence',
-      signal: direction,
+      name: '1. 60-Strategy Confluence',
+      signal: preliminaryDir,
       strength: bestScore,
-      summary: `Unified 20-strategy score ${bestScore}/100 (Edge +${directionalMargin})`,
+      summary: `Unified 60-strategy score ${bestScore}/100 (Edge +${directionalMargin})`,
     },
     {
       id: 'fundamental',
@@ -1417,7 +2303,7 @@ export function analyzeMarketCandles(params: {
             ? 'PUT'
             : 'NEUTRAL',
       strength: Math.round(Math.abs(rsi14 - 50) * 2.5 + (macd.crossedUp || macd.crossedDown ? 35 : 15)),
-      summary: `RSI ${rsi14.toFixed(1)}${rsiDivergence !== 'NONE' ? ` (${rsiDivergence} Div)` : ''} · MACD Hist ${macd.histogram >= 0 ? '+' : ''}${macd.histogram.toFixed(precision)}`,
+      summary: `RSI ${rsi14.toFixed(1)}${rsiDivergence !== 'NONE' ? ` (${rsiDivergence} Div)` : ''} · MACD ${macd.histogram >= 0 ? '+' : ''}${macd.histogram.toFixed(precision)}`,
     },
     {
       id: 'moving_averages',
@@ -1443,7 +2329,7 @@ export function analyzeMarketCandles(params: {
     {
       id: 'volatility',
       name: '13. Volatility (ATR)',
-      signal: volatilityRegime === 'EXTREME_SPIKE' || volatilityRegime === 'DEAD_FLAT' ? 'CAUTION' : direction,
+      signal: volatilityRegime === 'EXTREME_SPIKE' || volatilityRegime === 'DEAD_FLAT' ? 'CAUTION' : preliminaryDir,
       strength: volatilityRegime === 'OPTIMAL' ? 88 : volatilityRegime === 'EXPANSION' ? 70 : 30,
       summary: `${volatilityRegime} (${atrRatio.toFixed(2)}x median ATR)`,
     },
@@ -1451,13 +2337,13 @@ export function analyzeMarketCandles(params: {
       id: 'mtf',
       name: '14. Multi-Timeframe (MTF)',
       signal: mtfTrend === 'BULLISH' ? 'CALL' : mtfTrend === 'BEARISH' ? 'PUT' : 'NEUTRAL',
-      strength: mtfTrend === 'NEUTRAL' ? 40 : 85,
-      summary: `HTF Trend: ${mtfTrend}`,
+      strength: mtfTrend === 'NEUTRAL' ? 40 : mtfConfirmed ? 92 : 82,
+      summary: `HTF Trend: ${mtfTrend}${mtfConfirmed ? ' (Real HTF)' : ' (3x Synth)'}`,
     },
     {
       id: 'psychology',
       name: '15. Market Psychology',
-      signal: psych.bullPenalty > 0 || psych.bearPenalty > 0 ? 'CAUTION' : direction,
+      signal: psych.bullPenalty > 0 || psych.bearPenalty > 0 ? 'CAUTION' : preliminaryDir,
       strength: psych.bullPenalty > 0 || psych.bearPenalty > 0 ? 25 : 80,
       summary: psych.state,
     },
@@ -1498,14 +2384,102 @@ export function analyzeMarketCandles(params: {
     },
   ];
 
+  const strategyMatrix: StrategyFactor[] = [...strategies1to20, ...strategies21to60];
+
+  // Consensus Audit across all 60 strategies
+  let callVotes = 0;
+  let putVotes = 0;
+  let cautionVotes = 0;
+  for (const s of strategyMatrix) {
+    if (s.signal === 'CALL') callVotes++;
+    else if (s.signal === 'PUT') putVotes++;
+    else if (s.signal === 'CAUTION') cautionVotes++;
+  }
+  const activeVotes = Math.max(1, callVotes + putVotes);
+  const agreedStrategies = preliminaryDir === 'CALL' ? callVotes : preliminaryDir === 'PUT' ? putVotes : Math.max(callVotes, putVotes);
+  const opposingStrategies = preliminaryDir === 'CALL' ? putVotes : preliminaryDir === 'PUT' ? callVotes : Math.min(callVotes, putVotes);
+  const consensusPct = Math.round((agreedStrategies / activeVotes) * 100);
+
+  const breakdown = {
+    trendScore: isCall ? trendBull : trendBear,
+    patternScore: isCall ? patternBull : patternBear,
+    momentumScore: isCall ? momBull : momBear,
+    supportResistanceScore: isCall ? srTotalBull : srTotalBear,
+    volatilityScore: Math.min(15, isCall ? volPsychFundBull : volPsychFundBear),
+    payoutPenalty: Math.round(payoutPenalty),
+    qualityPenalty: qualityPenalty + chopPenalty + (isCall ? bullTrapPenalty : bearTrapPenalty),
+  };
+
+  // Quality & OTC-Algorithm Accuracy Gates
+  const rejectionReasons: string[] = [];
+  if (cooldownLossAtMs) {
+    const minsAgo = Math.max(1, Math.round((Date.now() - cooldownLossAtMs) / 60000));
+    rejectionReasons.push(`Post-loss OTC cooldown active (${minsAgo}m ago)`);
+  }
+  if (!fresh) rejectionReasons.push(`Stale market data (${lagSeconds}s lag > ${maxAllowedLag}s limit)`);
+  if (!completenessValid) {
+    rejectionReasons.push(`Incomplete candle history (${candles.length}/${config.min_candles} bars, ${completenessPct}% valid)`);
+  }
+  if (fundamental.highImpactWindow) {
+    rejectionReasons.push(`High-impact news blackout: ${fundamental.summary}`);
+  }
+  if (market.payout < config.min_payout) {
+    rejectionReasons.push(`Payout ${market.payout}% below ${config.min_payout}% minimum`);
+  }
+  if (preliminaryDir === 'NEUTRAL') {
+    rejectionReasons.push(`Directional conflict (CALL ${bullScore} vs PUT ${bearScore}, edge +${directionalMargin})`);
+  }
+  if (bestScore < config.min_score) {
+    rejectionReasons.push(`60-Strategy score ${bestScore} below ${config.min_score} threshold`);
+  }
+  if (atrRatio > 2.8) {
+    rejectionReasons.push(`Excessive volatility spike (ATR ratio ${atrRatio.toFixed(2)}x)`);
+  }
+  if (volatilityRegime === 'DEAD_FLAT') {
+    rejectionReasons.push('Dead-flat low volatility chop detected');
+  }
+  if (emaTangled) {
+    rejectionReasons.push('Sideways EMA tangle chop filtered for higher accuracy');
+  }
+  if (otcStrictActive) {
+    if (consensusPct < 56 || agreedStrategies < 20) {
+      rejectionReasons.push(`OTC Strict Consensus ${consensusPct}% (${agreedStrategies}/60) too weak`);
+    }
+    if (quantStats.choppinessIndex > 61.8 && quantStats.kaufmanEr < 0.22) {
+      rejectionReasons.push(`OTC Algo Chop filtered (CHOP ${quantStats.choppinessIndex.toFixed(1)}, ER ${(quantStats.kaufmanEr * 100).toFixed(0)}%)`);
+    }
+    if (otcMicro.otcFlatChop) {
+      rejectionReasons.push(`OTC micro-doji manipulation trap (${otcMicro.microDojiCount}/6 dojis)`);
+    }
+    if (selfAudit.winRatePct !== null && selfAudit.sampleCount >= 5 && selfAudit.winRatePct < 38) {
+      rejectionReasons.push(`Low walk-forward backtest rate (${selfAudit.winRatePct}%) on this pair`);
+    }
+    if (cautionVotes >= 9) {
+      rejectionReasons.push(`Elevated caution alerts (${cautionVotes} strategies flagged risk)`);
+    }
+  }
+
+  const qualified = rejectionReasons.length === 0;
+  const category: SignalCategory = bestScore >= config.sure_shot_min_score && consensusPct >= 66 ? 'SURE_SHOT' : 'STANDARD';
+
   const supportingEvidence: string[] = [];
-  if (direction !== 'NEUTRAL') {
-    supportingEvidence.push(`Structure & Trend: ${srFib.structure.replace(/_/g, ' ')} · MTF ${mtfTrend} · ADX ${adxInfo.adx.toFixed(1)}`);
-    supportingEvidence.push(`Candlestick & PA: ${pattern.label} · ${pattern.priceActionNote}`);
-    supportingEvidence.push(`RSI & MACD: RSI(14) ${rsi14.toFixed(1)}${rsiDivergence !== 'NONE' ? ` [${rsiDivergence} DIV]` : ''} · MACD ${macd.histogram >= 0 ? '+' : ''}${macd.histogram.toFixed(precision)} · ${cciWrRes.summary}`);
-    supportingEvidence.push(`Sniper & SMC: ${sniperRes.summary} · ${smcRes.summary} · ${vwapRes.summary}`);
-    supportingEvidence.push(`S/R & Fib: ${srFib.srContext}${srFib.fibGoldenZone ? ` · Fib ${srFib.fibRetracePct}% Golden Zone` : ''} · ${haRes.summary}`);
-    supportingEvidence.push(`Macro & Psych: ${fundamental.summary} · ${psych.state}`);
+  if (preliminaryDir !== 'NEUTRAL') {
+    supportingEvidence.push(
+      `60-Strategy Vote: ${agreedStrategies} agree / ${opposingStrategies} oppose (${consensusPct}% consensus) · Score ${bestScore}/100`,
+    );
+    supportingEvidence.push(
+      `Structure & Trend: ${srFib.structure.replace(/_/g, ' ')} · MTF ${mtfTrend}${mtfConfirmed ? ' [Real HTF]' : ''} · ADX ${adxInfo.adx.toFixed(1)} · ${f21.summary}`,
+    );
+    supportingEvidence.push(`Candlestick & PA: ${pattern.label} · ${pattern.priceActionNote} · ${f22.summary}`);
+    supportingEvidence.push(
+      `Momentum & Oscillators: RSI ${rsi14.toFixed(1)}${rsiDivergence !== 'NONE' ? ` [${rsiDivergence} DIV]` : ''} · MACD ${macd.histogram >= 0 ? '+' : ''}${macd.histogram.toFixed(precision)} · ${cciWrRes.summary}`,
+    );
+    supportingEvidence.push(
+      `Quant & OTC Guard: CHOP ${quantStats.choppinessIndex.toFixed(1)} · ER ${(quantStats.kaufmanEr * 100).toFixed(0)}% · Hurst ${quantStats.hurstExponent.toFixed(2)} · Trap Risk ${otcMicro.otcTrapRisk}`,
+    );
+    supportingEvidence.push(
+      `Sniper, SMC & Backtest: ${sniperRes.summary} · ${smcRes.summary} · Audit: ${selfAudit.factor.summary}`,
+    );
   }
 
   return {
@@ -1517,7 +2491,7 @@ export function analyzeMarketCandles(params: {
     precision,
     timeframeSec: tfSec,
     timeframeLabel: tfLabel,
-    direction,
+    direction: preliminaryDir,
     score: bestScore,
     directionalMargin,
     category,
@@ -1571,6 +2545,16 @@ export function analyzeMarketCandles(params: {
       fundamentalBias: fundamental.bias,
       fundamentalNote: fundamental.summary,
       volatilityRegime,
+      totalStrategies: strategyMatrix.length,
+      agreedStrategies,
+      opposingStrategies,
+      consensusPct,
+      choppinessIndex: Number(quantStats.choppinessIndex.toFixed(1)),
+      kaufmanEr: Number(quantStats.kaufmanEr.toFixed(2)),
+      hurstExponent: Number(quantStats.hurstExponent.toFixed(2)),
+      selfAuditWinRate: selfAudit.winRatePct,
+      otcTrapRisk: otcMicro.otcTrapRisk,
+      mtfConfirmed,
     },
     strategyMatrix,
     supportingEvidence,
@@ -1578,6 +2562,115 @@ export function analyzeMarketCandles(params: {
     ema9Series: ema9Series.slice(-60),
     ema21Series: ema21Series.slice(-60),
   };
+}
+
+export async function runDeepMultiPassAnalysis(params: {
+  markets: NxeMarket[];
+  tfSec: number;
+  config: ScannerConfigRow;
+  fetchMultiCandlesFn: (
+    symbols: string[],
+    tf: number,
+    limit: number,
+  ) => Promise<Map<string, { precision: number; price: number; candles: NxeCandle[] }>>;
+  recentLossMap?: Map<string, number>;
+  candleLimit?: number;
+  htfShortlistCount?: number;
+}): Promise<MarketAnalysisDiagnostics[]> {
+  const {
+    markets,
+    tfSec,
+    config,
+    fetchMultiCandlesFn,
+    recentLossMap = new Map<string, number>(),
+    candleLimit = 150,
+    htfShortlistCount = 10,
+  } = params;
+
+  if (markets.length === 0) return [];
+  const symbols = markets.map((m) => m.symbol);
+  const candleMap = await fetchMultiCandlesFn(symbols, tfSec, candleLimit);
+
+  // Pass 1: 60-Strategy scan on full 150-bar history
+  const pass1: MarketAnalysisDiagnostics[] = [];
+  for (const m of markets) {
+    const data = candleMap.get(m.symbol);
+    if (!data) continue;
+    pass1.push(
+      analyzeMarketCandles({
+        market: m,
+        candles: data.candles,
+        precision: data.precision,
+        currentPrice: data.price,
+        tfSec,
+        config,
+        cooldownLossAtMs: recentLossMap.get(m.symbol),
+      }),
+    );
+  }
+
+  pass1.sort((a, b) => {
+    if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+    if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
+    if (b.score !== a.score) return b.score - a.score;
+    return b.indicators.consensusPct - a.indicators.consensusPct;
+  });
+
+  // Pass 2: Fetch genuine Higher-Timeframe (HTF) candles for top shortlist & re-confirm
+  const shortlist = pass1
+    .filter((a) => a.freshness.fresh && a.completeness.valid && !recentLossMap.has(a.symbol))
+    .slice(0, htfShortlistCount);
+
+  if (shortlist.length === 0) return pass1;
+
+  const higherTfSec = getHigherTimeframeSec(tfSec);
+  const htfMap = await fetchMultiCandlesFn(
+    shortlist.map((a) => a.symbol),
+    higherTfSec,
+    70,
+  );
+
+  const marketBySymbol = new Map(markets.map((m) => [m.symbol, m]));
+  const upgradedMap = new Map<string, MarketAnalysisDiagnostics>();
+
+  for (const item of shortlist) {
+    const m = marketBySymbol.get(item.symbol);
+    const base = candleMap.get(item.symbol);
+    const htf = htfMap.get(item.symbol);
+    if (!m || !base || !htf?.candles || htf.candles.length < 20) continue;
+
+    const reAnalyzed = analyzeMarketCandles({
+      market: m,
+      candles: base.candles,
+      precision: base.precision,
+      currentPrice: base.price,
+      tfSec,
+      config,
+      higherTfCandles: htf.candles,
+      cooldownLossAtMs: recentLossMap.get(m.symbol),
+    });
+    upgradedMap.set(item.symbol, reAnalyzed);
+  }
+
+  const finalResults = pass1.map((a) => upgradedMap.get(a.symbol) ?? a);
+  finalResults.sort((a, b) => {
+    if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+    if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
+    const aMtf =
+      (a.direction === 'CALL' && a.indicators.mtfTrend === 'BULLISH') ||
+      (a.direction === 'PUT' && a.indicators.mtfTrend === 'BEARISH');
+    const bMtf =
+      (b.direction === 'CALL' && b.indicators.mtfTrend === 'BULLISH') ||
+      (b.direction === 'PUT' && b.indicators.mtfTrend === 'BEARISH');
+    if (aMtf !== bMtf) return aMtf ? -1 : 1;
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.indicators.consensusPct !== a.indicators.consensusPct) return b.indicators.consensusPct - a.indicators.consensusPct;
+    if (b.directionalMargin !== a.directionalMargin) return b.directionalMargin - a.directionalMargin;
+    if (b.payout !== a.payout) return b.payout - a.payout;
+    return a.freshness.lagSeconds - b.freshness.lagSeconds;
+  });
+
+  return finalResults;
 }
 
 export function buildSignalScreenshot(analysis: MarketAnalysisDiagnostics, signalId: string, timestampSec: number): string {

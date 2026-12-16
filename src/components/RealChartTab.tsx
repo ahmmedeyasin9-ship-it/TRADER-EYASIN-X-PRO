@@ -30,10 +30,10 @@ interface Props {
 
 const STEP_LABELS = ['Market', 'Direction', 'Confirm', 'Ready'] as const;
 const STEP_STATUS_LINES = [
-  'Reading live market data...',
-  'Reviewing current market conditions...',
-  'Cross-checking market signals...',
-  'Preparing entry setup...',
+  'Reading 150-bar live candles...',
+  'Running 60-strategy & quant confluence...',
+  'Verifying Real HTF & OTC algo guards...',
+  'Locking high-accuracy entry setup...',
 ];
 
 function formatBdHHMM(tsSec: number): string {
@@ -562,14 +562,37 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
                       {activeSignal.score}/100 ({activeSignal.category.replace('_', ' ')})
                     </span>
                   </div>
+                  {typeof activeSignal.indicators.consensusPct === 'number' && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">60-Strategy Consensus</span>
+                      <span className="font-mono font-semibold text-emerald-300 tabular-nums">
+                        {activeSignal.indicators.agreedStrategies}/{activeSignal.indicators.totalStrategies || 60} ({activeSignal.indicators.consensusPct}%)
+                      </span>
+                    </div>
+                  )}
+                  {typeof activeSignal.indicators.choppinessIndex === 'number' && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">HTF &amp; OTC Algo Audit</span>
+                      <span className="font-mono text-slate-200 tabular-nums">
+                        {activeSignal.indicators.mtfConfirmed ? 'Real HTF' : 'Synth HTF'} · CHOP {activeSignal.indicators.choppinessIndex} · {activeSignal.indicators.otcTrapRisk || 'LOW'} Risk
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {activeSignal.strategyMatrix && activeSignal.strategyMatrix.length > 0 && (
                   <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
-                    <div className="text-[11px] font-semibold text-slate-300">
-                      A-to-Z 20-Strategy Confluence Matrix
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-[11px] font-semibold text-slate-300">
+                        A-to-Z {activeSignal.strategyMatrix.length}-Strategy Confluence Matrix
+                      </div>
+                      {typeof activeSignal.indicators.consensusPct === 'number' && (
+                        <span className="text-[10px] font-mono font-semibold text-cyan-300">
+                          {activeSignal.indicators.agreedStrategies}/{activeSignal.strategyMatrix.length} ({activeSignal.indicators.consensusPct}%)
+                        </span>
+                      )}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-72 overflow-y-auto pr-1">
                       {activeSignal.strategyMatrix.map((st) => (
                         <div
                           key={st.id}

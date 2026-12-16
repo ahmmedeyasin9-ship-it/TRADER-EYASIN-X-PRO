@@ -20,6 +20,7 @@ import {
   FREE_DAILY_LIMITS,
   getBotCustomEmojis,
   getBotSetting,
+  getRecentUnsuccessfulSymbols,
   getScannerConfig,
   getSignalChannel,
   getUserByTelegramId,
@@ -63,6 +64,8 @@ import {
   analyzeMarketCandles,
   buildSignalScreenshot,
   formatTimeframeLabel,
+  getHigherTimeframeSec,
+  runDeepMultiPassAnalysis,
   type MarketAnalysisDiagnostics,
 } from './server/analyzer.ts';
 import {
@@ -153,6 +156,8 @@ async function createServer() {
         minPayout: cfg.min_payout,
         minCandles: cfg.min_candles,
         allowMtg1: cfg.allow_mtg1 === 1,
+        otcStrictMode: cfg.otc_strict_mode === 1,
+        lossCooldownMin: cfg.loss_cooldown_min,
         paymentGatewayMode: cfg.payment_gateway_mode,
       },
     });
@@ -461,58 +466,34 @@ async function createServer() {
         return;
       }
 
-      const candleMap = await fetchMultiCandles(
-        filteredMarkets.map((m) => m.symbol),
+      const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+      const analyses = await runDeepMultiPassAnalysis({
+        markets: filteredMarkets,
         tfSec,
-        100,
-      );
-
-      const analyses: MarketAnalysisDiagnostics[] = [];
-      for (const m of filteredMarkets) {
-        const data = candleMap.get(m.symbol);
-        if (!data) continue;
-        const analysis = analyzeMarketCandles({
-          market: m,
-          candles: data.candles,
-          precision: data.precision,
-          currentPrice: data.price,
-          tfSec,
-          config,
-        });
-        analyses.push(analysis);
-      }
-
-      analyses.sort((a, b) => {
-        if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
-        if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
-        const aMtf =
-          (a.direction === 'CALL' && a.indicators.mtfTrend === 'BULLISH') ||
-          (a.direction === 'PUT' && a.indicators.mtfTrend === 'BEARISH');
-        const bMtf =
-          (b.direction === 'CALL' && b.indicators.mtfTrend === 'BULLISH') ||
-          (b.direction === 'PUT' && b.indicators.mtfTrend === 'BEARISH');
-        if (aMtf !== bMtf) return aMtf ? -1 : 1;
-        if (b.score !== a.score) return b.score - a.score;
-        if (b.directionalMargin !== a.directionalMargin) return b.directionalMargin - a.directionalMargin;
-        if (b.payout !== a.payout) return b.payout - a.payout;
-        return a.freshness.lagSeconds - b.freshness.lagSeconds;
+        config,
+        fetchMultiCandlesFn: fetchMultiCandles,
+        recentLossMap,
+        candleLimit: 150,
+        htfShortlistCount: 10,
       });
 
       const qualifiedList = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
       const fallbackBest =
         qualifiedList[0] ??
-        analyses.find(
-          (a) =>
-            a.direction !== 'NEUTRAL' &&
-            a.freshness.fresh &&
-            a.completeness.valid &&
-            a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
-            a.indicators.atrRatio <= 2.8 &&
-            a.directionalMargin >= 8 &&
-            a.payout >= Math.max(40, config.min_payout - 10) &&
-            a.score >= Math.max(60, config.min_score - 12),
-        ) ??
-        null;
+        (config.otc_strict_mode === 1
+          ? null
+          : analyses.find(
+              (a) =>
+                !recentLossMap.has(a.symbol) &&
+                a.direction !== 'NEUTRAL' &&
+                a.freshness.fresh &&
+                a.completeness.valid &&
+                a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+                a.indicators.atrRatio <= 2.8 &&
+                a.directionalMargin >= 8 &&
+                a.payout >= Math.max(40, config.min_payout - 10) &&
+                a.score >= Math.max(60, config.min_score - 12),
+            ) ?? null);
       const best = fallbackBest;
 
       if (!best || best.direction === 'NEUTRAL') {
@@ -526,7 +507,7 @@ async function createServer() {
           candles: [],
           candidates: analyses.slice(0, 15).map(serializeDiagnostics),
           reason:
-            'No market satisfied all configurable analysis-quality requirements (score, payout, freshness, completeness, and directional clarity).',
+            'No market passed all 60-strategy, real-HTF, consensus, and OTC-algorithm quality gates right now.',
         });
         return;
       }
@@ -608,7 +589,12 @@ async function createServer() {
         return;
       }
 
-      const candleResp = await fetchCandles(symbol, tfSec, 120);
+      const higherTf = getHigherTimeframeSec(tfSec);
+      const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+      const [candleResp, htfResp] = await Promise.all([
+        fetchCandles(symbol, tfSec, 150),
+        fetchCandles(symbol, higherTf, 70).catch(() => null),
+      ]);
       const analysis = analyzeMarketCandles({
         market,
         candles: candleResp.candles,
@@ -616,6 +602,8 @@ async function createServer() {
         currentPrice: candleResp.price,
         tfSec,
         config,
+        higherTfCandles: htfResp?.candles,
+        cooldownLossAtMs: recentLossMap.get(symbol),
       });
 
       const nowSec = Math.floor(Date.now() / 1000);
@@ -717,10 +705,11 @@ async function createServer() {
         return;
       }
 
+      const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
       const symbols = targetMarkets.map((m) => m.symbol);
       const [baseMap, htfMap] = await Promise.all([
-        fetchMultiCandles(symbols, tfSec, 100),
-        fetchMultiCandles(symbols, higherTf, 60),
+        fetchMultiCandles(symbols, tfSec, 150),
+        fetchMultiCandles(symbols, higherTf, 70),
       ]);
 
       const analyses: MarketAnalysisDiagnostics[] = [];
@@ -737,6 +726,7 @@ async function createServer() {
             tfSec,
             config,
             higherTfCandles: htf?.candles,
+            cooldownLossAtMs: recentLossMap.get(m.symbol),
           }),
         );
       }
@@ -744,22 +734,25 @@ async function createServer() {
       analyses.sort((a, b) => {
         if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
         if (a.freshness.fresh !== b.freshness.fresh) return a.freshness.fresh ? -1 : 1;
-        return b.score - a.score;
+        if (b.score !== a.score) return b.score - a.score;
+        return b.indicators.consensusPct - a.indicators.consensusPct;
       });
 
       const best =
         analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ??
-        analyses.find(
-          (a) =>
-            a.direction !== 'NEUTRAL' &&
-            a.freshness.fresh &&
-            a.completeness.valid &&
-            a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
-            a.directionalMargin >= 8 &&
-            a.payout >= Math.max(40, config.min_payout - 10) &&
-            a.score >= Math.max(60, config.min_score - 12),
-        ) ??
-        null;
+        (config.otc_strict_mode === 1
+          ? null
+          : analyses.find(
+              (a) =>
+                !recentLossMap.has(a.symbol) &&
+                a.direction !== 'NEUTRAL' &&
+                a.freshness.fresh &&
+                a.completeness.valid &&
+                a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+                a.directionalMargin >= 8 &&
+                a.payout >= Math.max(40, config.min_payout - 10) &&
+                a.score >= Math.max(60, config.min_score - 12),
+            ) ?? null);
       if (!best || best.direction === 'NEUTRAL') {
         res.json({
           ok: true,
@@ -865,10 +858,11 @@ async function createServer() {
         return;
       }
 
+      const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
       const symbols = targetMarkets.map((m) => m.symbol);
       const [baseMap, htfMap] = await Promise.all([
-        fetchMultiCandles(symbols, tfSec, 90),
-        fetchMultiCandles(symbols, higherTf, 50),
+        fetchMultiCandles(symbols, tfSec, 150),
+        fetchMultiCandles(symbols, higherTf, 70),
       ]);
 
       const analyses: MarketAnalysisDiagnostics[] = [];
@@ -885,16 +879,20 @@ async function createServer() {
             tfSec,
             config,
             higherTfCandles: htf?.candles,
+            cooldownLossAtMs: recentLossMap.get(m.symbol),
           }),
         );
       }
 
       analyses.sort((a, b) => {
         if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
-        return b.score - a.score;
+        if (b.score !== a.score) return b.score - a.score;
+        return b.indicators.consensusPct - a.indicators.consensusPct;
       });
 
-      const directionalCandidates = analyses.filter((a) => a.direction !== 'NEUTRAL' && a.freshness.fresh && a.completeness.valid);
+      const directionalCandidates = analyses.filter(
+        (a) => !recentLossMap.has(a.symbol) && a.direction !== 'NEUTRAL' && a.freshness.fresh && a.completeness.valid,
+      );
       const qualifiedCandidates = directionalCandidates.filter((a) => a.qualified);
       const pool = qualifiedCandidates.length >= requestedCount ? qualifiedCandidates : directionalCandidates;
 

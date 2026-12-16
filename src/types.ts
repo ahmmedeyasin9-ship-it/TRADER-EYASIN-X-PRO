@@ -162,6 +162,16 @@ export interface MarketDiagnostics {
     fundamentalBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
     fundamentalNote?: string;
     volatilityRegime?: string;
+    totalStrategies?: number;
+    agreedStrategies?: number;
+    opposingStrategies?: number;
+    consensusPct?: number;
+    choppinessIndex?: number;
+    kaufmanEr?: number;
+    hurstExponent?: number;
+    selfAuditWinRate?: number | null;
+    otcTrapRisk?: 'LOW' | 'MEDIUM' | 'HIGH';
+    mtfConfirmed?: boolean;
   };
   strategyMatrix?: Array<{
     id: string;
@@ -361,6 +371,8 @@ export interface PublicConfig {
     minPayout: number;
     minCandles: number;
     allowMtg1: boolean;
+    otcStrictMode?: boolean;
+    lossCooldownMin?: number;
     paymentGatewayMode: string;
   };
 }
@@ -373,6 +385,8 @@ export interface ScannerConfigFull {
   min_candles: number;
   max_staleness_multiplier: number;
   allow_mtg1: number;
+  otc_strict_mode: number;
+  loss_cooldown_min: number;
   payment_gateway_mode: string;
   updated_at: number;
 }

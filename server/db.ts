@@ -110,6 +110,8 @@ export interface ScannerConfigRow {
   min_candles: number;
   max_staleness_multiplier: number;
   allow_mtg1: number;
+  otc_strict_mode: number;
+  loss_cooldown_min: number;
   payment_gateway_mode: string;
   updated_at: number;
 }
@@ -219,6 +221,8 @@ db.exec(`
     min_candles INTEGER NOT NULL DEFAULT 50,
     max_staleness_multiplier REAL NOT NULL DEFAULT 2.5,
     allow_mtg1 INTEGER NOT NULL DEFAULT 1,
+    otc_strict_mode INTEGER NOT NULL DEFAULT 1,
+    loss_cooldown_min INTEGER NOT NULL DEFAULT 12,
     payment_gateway_mode TEXT NOT NULL DEFAULT 'MANUAL_ADMIN',
     updated_at INTEGER NOT NULL
   );
@@ -307,6 +311,15 @@ if (!channelColNames.has('session_started_at')) {
   db.exec('ALTER TABLE signal_channels ADD COLUMN session_started_at INTEGER');
 }
 
+const scannerCfgCols = db.prepare('PRAGMA table_info(scanner_config)').all() as Array<{ name: string }>;
+const scannerCfgColNames = new Set(scannerCfgCols.map((c) => c.name));
+if (!scannerCfgColNames.has('otc_strict_mode')) {
+  db.exec('ALTER TABLE scanner_config ADD COLUMN otc_strict_mode INTEGER NOT NULL DEFAULT 1');
+}
+if (!scannerCfgColNames.has('loss_cooldown_min')) {
+  db.exec('ALTER TABLE scanner_config ADD COLUMN loss_cooldown_min INTEGER NOT NULL DEFAULT 12');
+}
+
 const channel1mMigrated = db
   .prepare("SELECT value FROM bot_settings WHERE key = 'channel_default_1m_v1'")
   .get() as { value: string } | undefined;
@@ -330,8 +343,8 @@ if (!existingConfig) {
   db.prepare(`
     INSERT INTO scanner_config (
       id, min_score, sure_shot_min_score, min_payout, min_candles,
-      max_staleness_multiplier, allow_mtg1, payment_gateway_mode, updated_at
-    ) VALUES (1, 72, 85, 60, 50, 2.5, 1, 'MANUAL_ADMIN', ?)
+      max_staleness_multiplier, allow_mtg1, otc_strict_mode, loss_cooldown_min, payment_gateway_mode, updated_at
+    ) VALUES (1, 72, 85, 60, 50, 2.5, 1, 1, 12, 'MANUAL_ADMIN', ?)
   `).run(Date.now());
 }
 
@@ -427,7 +440,10 @@ function toPlain<T>(row: unknown): T {
 
 export function getScannerConfig(): ScannerConfigRow {
   const row = db.prepare('SELECT * FROM scanner_config WHERE id = 1').get();
-  return toPlain<ScannerConfigRow>(row);
+  const plain = toPlain<ScannerConfigRow>(row);
+  if (typeof plain.otc_strict_mode !== 'number') plain.otc_strict_mode = 1;
+  if (typeof plain.loss_cooldown_min !== 'number') plain.loss_cooldown_min = 12;
+  return plain;
 }
 
 export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' | 'updated_at'>>): ScannerConfigRow {
@@ -439,6 +455,8 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
     min_candles: typeof patch.min_candles === 'number' ? Math.max(20, Math.min(300, Math.round(patch.min_candles))) : current.min_candles,
     max_staleness_multiplier: typeof patch.max_staleness_multiplier === 'number' ? Math.max(1.2, Math.min(10, patch.max_staleness_multiplier)) : current.max_staleness_multiplier,
     allow_mtg1: typeof patch.allow_mtg1 === 'number' ? (patch.allow_mtg1 ? 1 : 0) : current.allow_mtg1,
+    otc_strict_mode: typeof patch.otc_strict_mode === 'number' ? (patch.otc_strict_mode ? 1 : 0) : current.otc_strict_mode,
+    loss_cooldown_min: typeof patch.loss_cooldown_min === 'number' ? Math.max(0, Math.min(60, Math.round(patch.loss_cooldown_min))) : current.loss_cooldown_min,
     payment_gateway_mode: typeof patch.payment_gateway_mode === 'string' ? patch.payment_gateway_mode.slice(0, 40) : current.payment_gateway_mode,
     updated_at: Date.now(),
   };
@@ -446,7 +464,8 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
   db.prepare(`
     UPDATE scanner_config
     SET min_score = ?, sure_shot_min_score = ?, min_payout = ?, min_candles = ?,
-        max_staleness_multiplier = ?, allow_mtg1 = ?, payment_gateway_mode = ?, updated_at = ?
+        max_staleness_multiplier = ?, allow_mtg1 = ?, otc_strict_mode = ?, loss_cooldown_min = ?,
+        payment_gateway_mode = ?, updated_at = ?
     WHERE id = 1
   `).run(
     next.min_score,
@@ -455,6 +474,8 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
     next.min_candles,
     next.max_staleness_multiplier,
     next.allow_mtg1,
+    next.otc_strict_mode,
+    next.loss_cooldown_min,
     next.payment_gateway_mode,
     next.updated_at,
   );
@@ -778,6 +799,27 @@ export function updateSignalOutcome(params: {
     Date.now(),
     params.id,
   );
+}
+
+export function getRecentUnsuccessfulSymbols(withinMinutes = 12): Map<string, number> {
+  const result = new Map<string, number>();
+  if (withinMinutes <= 0) return result;
+  const cutoffMs = Date.now() - withinMinutes * 60 * 1000;
+  const rows = db
+    .prepare(`
+      SELECT market_symbol, MAX(COALESCE(verified_at, created_at)) AS last_loss_ms
+      FROM signals
+      WHERE status = 'UNSUCCESSFUL'
+        AND COALESCE(verified_at, created_at) >= ?
+      GROUP BY market_symbol
+    `)
+    .all(cutoffMs) as Array<{ market_symbol: string; last_loss_ms: number }>;
+  for (const r of rows) {
+    if (r.market_symbol) {
+      result.set(r.market_symbol, Number(r.last_loss_ms || Date.now()));
+    }
+  }
+  return result;
 }
 
 export function createPaymentRequest(input: {

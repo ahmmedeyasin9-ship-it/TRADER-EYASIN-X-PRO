@@ -19,6 +19,7 @@ import {
   getBotSetting,
   getChannelSessionStats,
   getPlatformSummary,
+  getRecentUnsuccessfulSymbols,
   getScannerConfig,
   getSignalById,
   getSignalChannel,
@@ -55,6 +56,8 @@ import {
   analyzeMarketCandles,
   buildSignalScreenshot,
   formatTimeframeLabel,
+  getHigherTimeframeSec,
+  runDeepMultiPassAnalysis,
   type MarketAnalysisDiagnostics,
 } from './analyzer.ts';
 import { generateTradeResultScreenshotSvg, renderScreenshotPng } from './screenshot.ts';
@@ -929,6 +932,7 @@ function compareBestAnalysis(a: MarketAnalysisDiagnostics, b: MarketAnalysisDiag
     (b.direction === 'PUT' && b.indicators.mtfTrend === 'BEARISH');
   if (aMtfAligned !== bMtfAligned) return aMtfAligned ? -1 : 1;
   if (b.score !== a.score) return b.score - a.score;
+  if (b.indicators.consensusPct !== a.indicators.consensusPct) return b.indicators.consensusPct - a.indicators.consensusPct;
   if (b.directionalMargin !== a.directionalMargin) return b.directionalMargin - a.directionalMargin;
   if (b.payout !== a.payout) return b.payout - a.payout;
   return a.freshness.lagSeconds - b.freshness.lagSeconds;
@@ -1420,7 +1424,8 @@ function buildSignalCaption(params: {
 
   const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
   const divNote = best.indicators.rsiDivergence !== 'NONE' ? ` (${best.indicators.rsiDivergence} Div)` : '';
-  const analysisNote = `${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)}${divNote} · MTF ${best.indicators.mtfTrend} · ${best.indicators.srContext}${fibNote}`;
+  const consensusNote = `${best.indicators.agreedStrategies}/${best.indicators.totalStrategies} Strategies (${best.indicators.consensusPct}%)`;
+  const analysisNote = `${consensusNote} · ${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)}${divNote} · MTF ${best.indicators.mtfTrend}${best.indicators.mtfConfirmed ? ' (Real HTF)' : ''} · CHOP ${best.indicators.choppinessIndex} · ${best.indicators.srContext}${fibNote}`;
   const modeLabel = mode === 'FUTURE' ? 'FUTURE SIGNAL' : mode === 'MANUAL' ? 'MANUAL SIGNAL' : 'AUTO #1 SIGNAL';
 
   return [
@@ -1429,7 +1434,7 @@ function buildSignalCaption(params: {
     `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
     `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
     `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
-    `🔥 <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
+    `🔥 <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code> · <code>${best.indicators.agreedStrategies}/60</code>`,
     `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
     `⏳ <b>Timeframe:</b> <code>${escapeHtml(tfText)}</code>`,
     `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
@@ -1621,51 +1626,71 @@ async function runBotScanner(
 
     const frame2 =
       lang === 'bn'
-        ? `${pulseIcon} <b>${target.length}টি সেরা মার্কেট অ্যানালাইজ হচ্ছে...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · VWAP · SMC · 20-Strategy`
-        : `${pulseIcon} <b>Analyzing ${target.length} Top Markets...</b>\n<code>[███████░░░] 75%</code> · EMA9/21 · VWAP · SMC · 20-Strategy`;
+        ? `${pulseIcon} <b>${target.length}টি মার্কেট ডিপ-স্ক্যান হচ্ছে (60-Strategy + Real HTF)...</b>\n<code>[███████░░░] 75%</code> · SMC · Quant · OTC Algo Guard`
+        : `${pulseIcon} <b>Deep Scanning ${target.length} Markets (60-Strategy + Real HTF)...</b>\n<code>[███████░░░] 75%</code> · SMC · Quant · OTC Algo Guard`;
 
-    const higherTf = tfSec >= 900 ? 3600 : tfSec >= 300 ? 900 : 300;
-    const [baseMap, htfMap, updatedStatusId] = await Promise.all([
-      fetchMultiCandles(symbols, tfSec, 100),
-      mode === 'FUTURE' ? fetchMultiCandles(symbols, higherTf, 60) : Promise.resolve(new Map()),
-      animateTouchFrame(chatId, statusMsgId, frame2),
-    ]);
-    statusMsgId = updatedStatusId ?? statusMsgId;
-
-    const analyses: MarketAnalysisDiagnostics[] = [];
-    for (const m of target) {
-      const data = baseMap.get(m.symbol);
-      if (!data) continue;
-      const htf = htfMap.get(m.symbol);
-      analyses.push(
-        analyzeMarketCandles({
-          market: m,
-          candles: data.candles,
-          precision: data.precision,
-          currentPrice: data.price,
+    const higherTf = getHigherTimeframeSec(tfSec);
+    const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+    let analyses: MarketAnalysisDiagnostics[] = [];
+    if (mode === 'FUTURE') {
+      const [baseMap, htfMap, updatedStatusId] = await Promise.all([
+        fetchMultiCandles(symbols, tfSec, 150),
+        fetchMultiCandles(symbols, higherTf, 70),
+        animateTouchFrame(chatId, statusMsgId, frame2),
+      ]);
+      statusMsgId = updatedStatusId ?? statusMsgId;
+      for (const m of target) {
+        const data = baseMap.get(m.symbol);
+        if (!data) continue;
+        const htf = htfMap.get(m.symbol);
+        analyses.push(
+          analyzeMarketCandles({
+            market: m,
+            candles: data.candles,
+            precision: data.precision,
+            currentPrice: data.price,
+            tfSec,
+            config,
+            higherTfCandles: htf?.candles,
+            cooldownLossAtMs: recentLossMap.get(m.symbol),
+          }),
+        );
+      }
+      analyses.sort(compareBestAnalysis);
+    } else {
+      const [deepList, updatedStatusId] = await Promise.all([
+        runDeepMultiPassAnalysis({
+          markets: target,
           tfSec,
           config,
-          higherTfCandles: htf?.candles,
+          fetchMultiCandlesFn: fetchMultiCandles,
+          recentLossMap,
+          candleLimit: 150,
+          htfShortlistCount: 10,
         }),
-      );
+        animateTouchFrame(chatId, statusMsgId, frame2),
+      ]);
+      statusMsgId = updatedStatusId ?? statusMsgId;
+      analyses = deepList.sort(compareBestAnalysis);
     }
 
-    analyses.sort(compareBestAnalysis);
     const strictBest = analyses.find((a) => a.qualified && a.direction !== 'NEUTRAL') ?? null;
     const highConvictionFallback =
       strictBest ??
-      analyses.find(
-        (a) =>
-          a.direction !== 'NEUTRAL' &&
-          a.freshness.fresh &&
-          a.completeness.valid &&
-          a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
-          a.indicators.atrRatio <= 2.8 &&
-          a.payout >= Math.max(40, config.min_payout - 10) &&
-          a.directionalMargin >= 8 &&
-          a.score >= Math.max(60, config.min_score - 12),
-      ) ??
-      null;
+      (config.otc_strict_mode === 1
+        ? null
+        : analyses.find(
+            (a) =>
+              !recentLossMap.has(a.symbol) &&
+              a.direction !== 'NEUTRAL' &&
+              a.freshness.fresh &&
+              a.completeness.valid &&
+              a.indicators.volatilityRegime !== 'DEAD_FLAT' &&
+              a.indicators.atrRatio <= 2.8 &&
+              a.payout >= Math.max(40, config.min_payout - 10) &&
+              a.directionalMargin >= 8 &&
+              a.score >= Math.max(60, config.min_score - 12),
+          ) ?? null);
     const best = highConvictionFallback;
     const againCallback = mode === 'FUTURE' ? 'TOOL:FUTURE' : overrideFilter ? `SCAN_AUTO:${overrideFilter}` : 'TOOL:AUTO';
 
@@ -1798,8 +1823,13 @@ async function runManualPairSignal(
 
   try {
     const tfSec = user.preferred_tf || 60;
+    const higherTf = getHigherTimeframeSec(tfSec);
     const config = getScannerConfig();
-    const candleResp = await fetchCandles(symbol, tfSec, 120);
+    const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+    const [candleResp, htfResp] = await Promise.all([
+      fetchCandles(symbol, tfSec, 150),
+      fetchCandles(symbol, higherTf, 70).catch(() => null),
+    ]);
     const analysis = analyzeMarketCandles({
       market,
       candles: candleResp.candles,
@@ -1807,6 +1837,8 @@ async function runManualPairSignal(
       currentPrice: candleResp.price,
       tfSec,
       config,
+      higherTfCandles: htfResp?.candles,
+      cooldownLossAtMs: recentLossMap.get(symbol),
     });
 
     if (!analysis.qualified || analysis.direction === 'NEUTRAL') {
@@ -2108,8 +2140,13 @@ async function handlePairInsight(
   );
 
   const tfSec = user.preferred_tf || 60;
+  const higherTf = getHigherTimeframeSec(tfSec);
   const config = getScannerConfig();
-  const candleResp = await fetchCandles(symbol, tfSec, 120);
+  const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+  const [candleResp, htfResp] = await Promise.all([
+    fetchCandles(symbol, tfSec, 150),
+    fetchCandles(symbol, higherTf, 70).catch(() => null),
+  ]);
   const analysis = analyzeMarketCandles({
     market,
     candles: candleResp.candles,
@@ -2117,6 +2154,8 @@ async function handlePairInsight(
     currentPrice: candleResp.price,
     tfSec,
     config,
+    higherTfCandles: htfResp?.candles,
+    cooldownLossAtMs: recentLossMap.get(symbol),
   });
 
   const caption = [
@@ -2612,9 +2651,10 @@ async function sendAdminScannerConfig(chatId: number, user: UserRow, editMessage
   const cfg = getScannerConfig();
 
   const text = [
-    `<blockquote><b>⚙️ ${lang === 'bn' ? 'স্ক্যানার কোয়ালিটি রুলস' : 'Scanner Quality Rules'}</b>`,
+    `<blockquote><b>⚙️ ${lang === 'bn' ? 'স্ক্যানার কোয়ালিটি রুলস (60-Strategy)' : 'Scanner Quality Rules (60-Strategy)'}</b>`,
     `🎯 <b>Min Score:</b> <code>${cfg.min_score}/100</code> · <b>Sure Shot:</b> <code>${cfg.sure_shot_min_score}/100</code>`,
-    `💰 <b>Min Payout:</b> <code>${cfg.min_payout}%</code> · <b>MTG 1:</b> <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code></blockquote>`,
+    `💰 <b>Min Payout:</b> <code>${cfg.min_payout}%</code> · <b>MTG 1:</b> <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code>`,
+    `🛡️ <b>OTC Strict Algo:</b> <code>${cfg.otc_strict_mode ? 'ON' : 'OFF'}</code> · <b>Loss Cooldown:</b> <code>${cfg.loss_cooldown_min}m</code></blockquote>`,
     '',
     '👇 <i>Tap any setting below to update live:</i>',
   ].join('\n');
@@ -2631,6 +2671,15 @@ async function sendAdminScannerConfig(chatId: number, user: UserRow, editMessage
       { text: cfg.min_payout === 60 ? '✓ 60%' : '60%', callback_data: 'ADMIN:CFG_SET:min_payout:60', style: cfg.min_payout === 60 ? 'success' : 'primary' },
       { text: cfg.min_payout === 70 ? '✓ 70%' : '70%', callback_data: 'ADMIN:CFG_SET:min_payout:70', style: cfg.min_payout === 70 ? 'success' : 'primary' },
       { text: cfg.min_payout === 80 ? '✓ 80%' : '80%', callback_data: 'ADMIN:CFG_SET:min_payout:80', style: cfg.min_payout === 80 ? 'success' : 'primary' },
+    ],
+    [
+      { text: cfg.otc_strict_mode ? '✓ OTC Strict: ON' : 'OTC Strict: ON', callback_data: 'ADMIN:CFG_SET:otc_strict_mode:1', style: cfg.otc_strict_mode ? 'success' : 'primary' },
+      { text: !cfg.otc_strict_mode ? '✓ OTC Strict: OFF' : 'OTC Strict: OFF', callback_data: 'ADMIN:CFG_SET:otc_strict_mode:0', style: !cfg.otc_strict_mode ? 'danger' : 'primary' },
+    ],
+    [
+      { text: cfg.loss_cooldown_min === 0 ? '✓ Cooldown: OFF' : 'Cooldown: OFF', callback_data: 'ADMIN:CFG_SET:loss_cooldown_min:0', style: cfg.loss_cooldown_min === 0 ? 'danger' : 'primary' },
+      { text: cfg.loss_cooldown_min === 12 ? '✓ 12m Wait' : '12m Wait', callback_data: 'ADMIN:CFG_SET:loss_cooldown_min:12', style: cfg.loss_cooldown_min === 12 ? 'success' : 'primary' },
+      { text: cfg.loss_cooldown_min === 20 ? '✓ 20m Wait' : '20m Wait', callback_data: 'ADMIN:CFG_SET:loss_cooldown_min:20', style: cfg.loss_cooldown_min === 20 ? 'success' : 'primary' },
     ],
     [
       { text: cfg.allow_mtg1 ? '✓ MTG 1: ON' : 'MTG 1: ON', callback_data: 'ADMIN:CFG_SET:allow_mtg1:1', style: cfg.allow_mtg1 ? 'success' : 'primary' },
@@ -2848,37 +2897,26 @@ export async function triggerImmediateChannelSignal(
       return { ok: false, status: 'NO_VALID_SIGNAL', message: `No active ${ch.market_filter} markets available right now.` };
     }
 
-    const candleMap = await fetchMultiCandles(
-      pool.map((m) => m.symbol),
-      ch.tf_sec,
-      100,
-    );
-
-    const analyses: MarketAnalysisDiagnostics[] = [];
-    for (const m of pool) {
-      const data = candleMap.get(m.symbol);
-      if (!data) continue;
-      analyses.push(
-        analyzeMarketCandles({
-          market: m,
-          candles: data.candles,
-          precision: data.precision,
-          currentPrice: data.price,
-          tfSec: ch.tf_sec,
-          config,
-        }),
-      );
-    }
-
+    const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+    const analyses = await runDeepMultiPassAnalysis({
+      markets: pool,
+      tfSec: ch.tf_sec,
+      config,
+      fetchMultiCandlesFn: fetchMultiCandles,
+      recentLossMap,
+      candleLimit: 150,
+      htfShortlistCount: 10,
+    });
     analyses.sort(compareBestAnalysis);
     const strictQualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
     const sessionFallbackMinScore = Math.max(58, config.min_score - 14);
     const sessionCandidates =
       strictQualified.length > 0
         ? strictQualified
-        : opts?.allowSessionFallback
+        : opts?.allowSessionFallback && config.otc_strict_mode !== 1
           ? analyses.filter(
               (a) =>
+                !recentLossMap.has(a.symbol) &&
                 a.direction !== 'NEUTRAL' &&
                 a.freshness.fresh &&
                 a.completeness.valid &&
@@ -2892,7 +2930,7 @@ export async function triggerImmediateChannelSignal(
       return {
         ok: false,
         status: 'NO_VALID_SIGNAL',
-        message: opts?.silentIfNone ? '' : 'No pair qualified above strict score/payout thresholds right now.',
+        message: opts?.silentIfNone ? '' : 'No pair qualified above strict 60-strategy & OTC accuracy gates right now.',
       };
     }
 
@@ -2942,37 +2980,29 @@ export async function triggerDirectionalChannelSignal(
       return { ok: false, status: 'NO_VALID_SIGNAL', message: `No active ${ch.market_filter} markets available right now.` };
     }
 
-    const candleMap = await fetchMultiCandles(
-      pool.map((m) => m.symbol),
-      ch.tf_sec,
-      100,
-    );
-
-    const analyses: MarketAnalysisDiagnostics[] = [];
-    for (const m of pool) {
-      const data = candleMap.get(m.symbol);
-      if (!data) continue;
-      analyses.push(
-        analyzeMarketCandles({
-          market: m,
-          candles: data.candles,
-          precision: data.precision,
-          currentPrice: data.price,
-          tfSec: ch.tf_sec,
-          config,
-        }),
-      );
-    }
-
+    const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
+    const analyses = await runDeepMultiPassAnalysis({
+      markets: pool,
+      tfSec: ch.tf_sec,
+      config,
+      fetchMultiCandlesFn: fetchMultiCandles,
+      recentLossMap,
+      candleLimit: 150,
+      htfShortlistCount: 10,
+    });
     analyses.sort(compareBestAnalysis);
     const strictMatches = analyses.filter((a) => a.qualified && a.direction === targetDirection);
-    const fallbackMatches = analyses.filter(
-      (a) =>
-        a.direction === targetDirection &&
-        a.freshness.fresh &&
-        a.completeness.valid &&
-        a.score >= 52,
-    );
+    const fallbackMatches =
+      config.otc_strict_mode === 1
+        ? []
+        : analyses.filter(
+            (a) =>
+              !recentLossMap.has(a.symbol) &&
+              a.direction === targetDirection &&
+              a.freshness.fresh &&
+              a.completeness.valid &&
+              a.score >= 52,
+          );
     const candidates = strictMatches.length > 0 ? strictMatches : fallbackMatches;
     const chosen = candidates.find((a) => a.symbol !== ch.last_symbol) ?? candidates[0] ?? null;
 
@@ -3032,7 +3062,7 @@ export async function startChannelSession(
     `${shieldIcon} <b>Risk Rule:</b> <code>${mtgLabel}</code>`,
     `${clockIcon} <b>Started At:</b> <code>${bdTime}</code>`,
     '',
-    `<blockquote>⚡ <b>20-Strategy Continuous Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
+    `<blockquote>⚡ <b>60-Strategy Quantum Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
     '🛡️ <b>Admin:</b> 👨‍💻 @tradereyasin7',
   ].join('\n');
 
@@ -4039,6 +4069,10 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
             updateScannerConfig({ min_payout: val });
           } else if (field === 'allow_mtg1' && Number.isFinite(val)) {
             updateScannerConfig({ allow_mtg1: val ? 1 : 0 });
+          } else if (field === 'otc_strict_mode' && Number.isFinite(val)) {
+            updateScannerConfig({ otc_strict_mode: val ? 1 : 0 });
+          } else if (field === 'loss_cooldown_min' && Number.isFinite(val)) {
+            updateScannerConfig({ loss_cooldown_min: val });
           }
           await sendAdminScannerConfig(chatId, user, editMsgId);
           return;

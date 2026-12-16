@@ -164,6 +164,8 @@ export function AdminView({ t, onMembershipChanged }: Props) {
         min_payout: scannerCfg.min_payout,
         min_candles: scannerCfg.min_candles,
         allow_mtg1: scannerCfg.allow_mtg1,
+        otc_strict_mode: scannerCfg.otc_strict_mode,
+        loss_cooldown_min: scannerCfg.loss_cooldown_min,
         payment_gateway_mode: scannerCfg.payment_gateway_mode,
       });
       setScannerCfg(res.config);
@@ -803,6 +805,28 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 <option value={1}>Enabled (1-Step Recovery Tracking)</option>
                 <option value={0}>Disabled (Direct Candle Only)</option>
               </select>
+            </label>
+            <label className="space-y-1.5">
+              <span className="text-slate-400 block">OTC Strict Algorithm Filter</span>
+              <select
+                value={scannerCfg.otc_strict_mode ?? 1}
+                onChange={(e) => setScannerCfg({ ...scannerCfg, otc_strict_mode: Number(e.target.value) })}
+                className="w-full min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-slate-100"
+              >
+                <option value={1}>ON — Strict 60-Strategy &amp; Anti-Chop OTC Guard</option>
+                <option value={0}>OFF — Standard Fallback Allowed</option>
+              </select>
+            </label>
+            <label className="space-y-1.5">
+              <span className="text-slate-400 block">Post-Loss Pair Cooldown (0-60 min)</span>
+              <input
+                type="number"
+                min={0}
+                max={60}
+                value={scannerCfg.loss_cooldown_min ?? 12}
+                onChange={(e) => setScannerCfg({ ...scannerCfg, loss_cooldown_min: Number(e.target.value) })}
+                className="w-full min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-slate-100 font-mono"
+              />
             </label>
             <label className="space-y-1.5">
               <span className="text-slate-400 block">Payment Gateway Mode</span>

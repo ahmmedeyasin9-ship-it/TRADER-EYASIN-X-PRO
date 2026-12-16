@@ -130,15 +130,19 @@ async function runLocalChartAnalysis(params: {
     }
   }
 
-  // Optional live 15-strategy cross-check if user picked a pair (or live feed available)
+  // Optional live 60-strategy cross-check if user picked a pair (or live feed available)
   let liveDiag = null;
   if (optionalSymbol && isNxeConfigured()) {
     try {
       const tfSec = optionalTfSec && [30, 60, 120, 300, 900].includes(optionalTfSec) ? optionalTfSec : 60;
+      const higherTf = tfSec >= 900 ? 3600 : tfSec >= 300 ? 900 : 300;
       const { markets } = await fetchMarkets();
       const market = markets.find((m) => m.symbol === optionalSymbol);
       if (market) {
-        const candleResp = await fetchCandles(market.symbol, tfSec, 120);
+        const [candleResp, htfResp] = await Promise.all([
+          fetchCandles(market.symbol, tfSec, 150),
+          fetchCandles(market.symbol, higherTf, 70).catch(() => null),
+        ]);
         liveDiag = analyzeMarketCandles({
           market,
           candles: candleResp.candles,
@@ -146,6 +150,7 @@ async function runLocalChartAnalysis(params: {
           currentPrice: candleResp.price,
           tfSec,
           config: getScannerConfig(),
+          higherTfCandles: htfResp?.candles,
         });
       }
     } catch {

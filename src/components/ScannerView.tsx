@@ -509,7 +509,16 @@ export function ScannerView({
                   </div>
 
                   <div className="pt-3 border-t border-slate-800/80 space-y-2">
-                    <h4 className="text-xs font-semibold text-slate-300">15 A-to-Z Strategy Indicators</h4>
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-slate-300">
+                        {selected.strategyMatrix?.length || 60} A-to-Z Strategy Indicators
+                      </h4>
+                      {typeof selected.indicators.consensusPct === 'number' && (
+                        <span className="text-[11px] font-mono text-cyan-300">
+                          {selected.indicators.agreedStrategies}/{selected.strategyMatrix?.length || 60} ({selected.indicators.consensusPct}%)
+                        </span>
+                      )}
+                    </div>
                     <ul className="space-y-1.5 text-xs text-slate-400">
                       {selected.supportingEvidence.map((item, idx) => (
                         <li key={idx} className="leading-relaxed">
@@ -518,7 +527,7 @@ export function ScannerView({
                       ))}
                     </ul>
                     {selected.strategyMatrix && selected.strategyMatrix.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 max-h-72 overflow-y-auto pr-1">
                         {selected.strategyMatrix.map((st) => (
                           <div
                             key={st.id}
