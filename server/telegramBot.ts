@@ -123,9 +123,9 @@ function getMiniAppUrl(): string | null {
   const candidates = [
     process.env.MINI_APP_URL?.trim(),
     savedMiniAppUrl,
-    process.env.SHARED_APP_URL?.trim(),
-    process.env.TELEGRAM_WEBHOOK_URL?.trim(),
     getPlatformPublicOrigin(),
+    process.env.TELEGRAM_WEBHOOK_URL?.trim(),
+    process.env.SHARED_APP_URL?.trim(),
     process.env.APP_URL?.trim(),
   ];
   for (const raw of candidates) {
