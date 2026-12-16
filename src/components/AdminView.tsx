@@ -600,7 +600,8 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                         }}
                         className="min-h-[36px] px-2 rounded-lg bg-[#0B1221] border border-slate-800 text-slate-200"
                       >
-                        <option value={1}>Gap: 1 min</option>
+                        <option value={0}>Pace: After Result (1-by-1)</option>
+                        <option value={1}>Gap: 1 min (Every Min)</option>
                         <option value={2}>Gap: 2 min</option>
                         <option value={3}>Gap: 3 min</option>
                         <option value={5}>Gap: 5 min</option>

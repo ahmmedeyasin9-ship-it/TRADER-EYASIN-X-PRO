@@ -14,6 +14,7 @@ import {
   FREE_DAILY_LIMITS,
   getBotCustomEmojis,
   getBotSetting,
+  getChannelSessionStats,
   getPlatformSummary,
   getScannerConfig,
   getSignalById,
@@ -24,6 +25,7 @@ import {
   getUserSignals,
   getUserStats,
   getUserTodayOutcomeSummary,
+  hasPendingChannelSignal,
   insertSignal,
   listActiveSignalChannels,
   listSignalChannels,
@@ -153,11 +155,13 @@ const botState: TelegramBotState = {
 let pollingOffset = 0;
 let pollingActive = false;
 let autoResultTimerStarted = false;
+let autoResultRunning = false;
 let channelTickTimerStarted = false;
 let channelTickRunning = false;
 let botSelfId: number | null = null;
 const pendingEmojiSlotByUser = new Map<string, string>();
 const chatQueues = new Map<number, Promise<void>>();
+const answeredCallbackIds = new Set<string>();
 
 interface TelegramUserObj {
   id: number;
@@ -355,7 +359,11 @@ async function callTelegramApiRaw<T>(
         throw new Error('TELEGRAM_CONFLICT_409');
       }
       const desc = json.description || `HTTP ${res.status}`;
-      if (!desc.toLowerCase().includes('message is not modified') && method !== 'setMessageReaction') {
+      const lowerDesc = desc.toLowerCase();
+      const isBenignAnswerError =
+        method === 'answerCallbackQuery' &&
+        (lowerDesc.includes('query is too old') || lowerDesc.includes('query id is invalid'));
+      if (!lowerDesc.includes('message is not modified') && method !== 'setMessageReaction' && !isBenignAnswerError) {
         console.error(`[TelegramBot API] ${method} failed (${json.error_code ?? res.status}): ${desc}`);
       }
       return {
@@ -663,6 +671,14 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
 
   if (isOwner) {
     rows.push([
+      makeBtn(
+        'auto',
+        isBn ? 'চ্যানেল অটো সেন্ড' : 'Channel Auto Send',
+        '📢',
+        'ADMIN:CHANNELS',
+        'primary',
+        map,
+      ),
       makeBtn(
         'shield',
         isBn ? 'ওনার এডমিন প্যানেল' : 'Owner Admin Panel',
@@ -2415,6 +2431,10 @@ function ensureChannelSystemUser(): void {
   });
 }
 
+function formatChannelIntervalLabel(intervalMin: number): string {
+  return intervalMin <= 0 ? 'After Result (1-by-1)' : `${intervalMin}m`;
+}
+
 function buildChannelWelcomeText(ch: SignalChannelRow): string {
   const map = getEmojiMap();
   const brandIcon = ce('brand', '💎', map);
@@ -2422,13 +2442,14 @@ function buildChannelWelcomeText(ch: SignalChannelRow): string {
   const clockIcon = ce('clock', '🕒', map);
   const shieldIcon = ce('shield', '🛡', map);
   const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
+  const gapLabel = formatChannelIntervalLabel(ch.interval_min);
 
   return [
     `<b>${brandIcon} TRADER EYASIN X PRO — CHANNEL AUTO SIGNAL ACTIVATED!</b>`,
     '',
     `<blockquote>${autoIcon} <b>Channel:</b> ${escapeHtml(ch.title)}`,
-    `✅ <b>Status:</b> <code>LIVE AUTO SIGNAL ON</code>`,
-    `${clockIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(ch.market_filter)}</code> · Every <code>${ch.interval_min}m</code>`,
+    `✅ <b>Status:</b> <code>LIVE AUTO SIGNAL ON (24/7)</code>`,
+    `${clockIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(ch.market_filter)}</code> · <code>${escapeHtml(gapLabel)}</code>`,
     `${shieldIcon} <b>MTG:</b> <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct Only'}</code> · <b>Auto Results:</b> <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
     '',
     '📡 <i>Qualified high-probability #1 setups and verified WIN/LOSS screenshots will auto-post here 24/7.</i>',
@@ -2558,7 +2579,7 @@ async function deliverChannelSignal(
 
 export async function triggerImmediateChannelSignal(
   chatId: string,
-  opts?: { silentIfNone?: boolean },
+  opts?: { silentIfNone?: boolean; allowSessionFallback?: boolean },
 ): Promise<{ ok: boolean; status: 'SENT' | 'NO_VALID_SIGNAL' | 'ERROR'; message: string }> {
   const ch = getSignalChannel(chatId);
   if (!ch) return { ok: false, status: 'ERROR', message: 'Channel not found' };
@@ -2599,8 +2620,22 @@ export async function triggerImmediateChannelSignal(
     }
 
     analyses.sort(compareBestAnalysis);
-    const qualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
-    const chosen = qualified.find((a) => a.symbol !== ch.last_symbol) ?? qualified[0] ?? null;
+    const strictQualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
+    const sessionFallbackMinScore = Math.max(58, config.min_score - 14);
+    const sessionCandidates =
+      strictQualified.length > 0
+        ? strictQualified
+        : opts?.allowSessionFallback
+          ? analyses.filter(
+              (a) =>
+                a.direction !== 'NEUTRAL' &&
+                a.freshness.fresh &&
+                a.completeness.valid &&
+                a.payout >= Math.max(60, config.min_payout - 10) &&
+                a.score >= sessionFallbackMinScore,
+            )
+          : [];
+    const chosen = sessionCandidates.find((a) => a.symbol !== ch.last_symbol) ?? sessionCandidates[0] ?? null;
 
     if (!chosen) {
       return {
@@ -2621,6 +2656,205 @@ export async function triggerImmediateChannelSignal(
   }
 }
 
+export async function triggerDirectionalChannelSignal(
+  chatId: string,
+  targetDirection: 'CALL' | 'PUT',
+): Promise<{ ok: boolean; status: 'SENT' | 'NO_VALID_SIGNAL' | 'ERROR'; message: string }> {
+  const ch = getSignalChannel(chatId);
+  if (!ch) return { ok: false, status: 'ERROR', message: 'Channel not found' };
+  if (!ch.is_admin) return { ok: false, status: 'ERROR', message: 'Bot must be Channel Admin first' };
+  if (!getBotToken()) return { ok: false, status: 'ERROR', message: 'Telegram bot token not configured' };
+  if (!isNxeConfigured()) return { ok: false, status: 'ERROR', message: 'NXE_API_KEY not configured' };
+
+  try {
+    const config = getScannerConfig();
+    const { markets } = await fetchMarkets();
+    const byType = markets.filter((m) => (ch.market_filter === 'ALL' ? true : m.marketType === ch.market_filter));
+    const highPayout = byType.filter((m) => m.payout >= config.min_payout);
+    const pool = (highPayout.length > 0 ? highPayout : byType).sort((a, b) => b.payout - a.payout);
+    if (pool.length === 0) {
+      return { ok: false, status: 'NO_VALID_SIGNAL', message: `No active ${ch.market_filter} markets available right now.` };
+    }
+
+    const candleMap = await fetchMultiCandles(
+      pool.map((m) => m.symbol),
+      ch.tf_sec,
+      100,
+    );
+
+    const analyses: MarketAnalysisDiagnostics[] = [];
+    for (const m of pool) {
+      const data = candleMap.get(m.symbol);
+      if (!data) continue;
+      analyses.push(
+        analyzeMarketCandles({
+          market: m,
+          candles: data.candles,
+          precision: data.precision,
+          currentPrice: data.price,
+          tfSec: ch.tf_sec,
+          config,
+        }),
+      );
+    }
+
+    analyses.sort(compareBestAnalysis);
+    const strictMatches = analyses.filter((a) => a.qualified && a.direction === targetDirection);
+    const fallbackMatches = analyses.filter(
+      (a) =>
+        a.direction === targetDirection &&
+        a.freshness.fresh &&
+        a.completeness.valid &&
+        a.score >= 52,
+    );
+    const candidates = strictMatches.length > 0 ? strictMatches : fallbackMatches;
+    const chosen = candidates.find((a) => a.symbol !== ch.last_symbol) ?? candidates[0] ?? null;
+
+    if (!chosen) {
+      const label = targetDirection === 'CALL' ? 'UP (CALL)' : 'DOWN (PUT)';
+      return {
+        ok: false,
+        status: 'NO_VALID_SIGNAL',
+        message: `No clean ${label} market found right now. Try again in a moment.`,
+      };
+    }
+
+    const delivered = await deliverChannelSignal(ch, chosen);
+    if (!delivered.ok) {
+      return { ok: false, status: 'ERROR', message: delivered.error || 'Failed to post signal to channel' };
+    }
+    const dirLabel = targetDirection === 'CALL' ? 'UP 🟢 CALL' : 'DOWN 🔴 PUT';
+    return { ok: true, status: 'SENT', message: `Sent ${dirLabel} · ${chosen.name} (${chosen.score}/100) to ${ch.title}` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Directional scan error';
+    return { ok: false, status: 'ERROR', message: msg };
+  }
+}
+
+export async function startChannelSession(
+  chatId: string,
+): Promise<{ ok: boolean; message: string }> {
+  const ch = getSignalChannel(chatId);
+  if (!ch) return { ok: false, message: 'Channel not found' };
+  if (!ch.is_admin) return { ok: false, message: 'Bot must be Channel Admin first' };
+
+  const numericChatId = Number(ch.chat_id);
+  if (!Number.isFinite(numericChatId)) return { ok: false, message: 'Invalid channel ID' };
+
+  const nowMs = Date.now();
+  const updated = updateSignalChannelSettings(ch.chat_id, {
+    enabled: 1,
+    session_started_at: nowMs,
+    last_error: null,
+  }) ?? ch;
+
+  const map = getEmojiMap();
+  const brandIcon = ce('brand', '🚀', map);
+  const clockIcon = ce('clock', '🕒', map);
+  const shieldIcon = ce('shield', '🛡', map);
+  const bdTime = new Date(nowMs + 6 * 3600_000).toISOString().slice(11, 16) + ' BD';
+  const tfLabel = formatTimeframeLabel(updated.tf_sec).toUpperCase();
+  const mtgLabel = updated.allow_mtg ? '1-Step MTG Allowed' : 'Direct Entry Only';
+  const gapLabel = updated.interval_min <= 0 ? 'After Each Result (1-by-1)' : `Every ${updated.interval_min}m (Continuous)`;
+
+  const text = [
+    `<b>${brandIcon} TRADER EYASIN X PRO · SESSION STARTED</b>`,
+    '',
+    `🟢 <b>Status:</b> <code>LIVE 24/7 AUTO SIGNALS ON</code>`,
+    `📊 <b>Market Mode:</b> <code>${updated.market_filter}</code> · ⏱ <b>TF:</b> <code>${tfLabel}</code> · 🔄 <b>Pace:</b> <code>${escapeHtml(gapLabel)}</code>`,
+    `${shieldIcon} <b>Risk Rule:</b> <code>${mtgLabel}</code>`,
+    `${clockIcon} <b>Started At:</b> <code>${bdTime}</code>`,
+    '',
+    `<blockquote>⚡ <b>15-Strategy Continuous Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
+    '👨🏻‍💻 <b>Admin:</b> @tradereyasin7',
+  ].join('\n');
+
+  const res = await callTelegramApiRaw('sendMessage', {
+    chat_id: numericChatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  });
+
+  if (!res.ok) {
+    markChannelError(updated.chat_id, res.description || 'Failed to send session start banner');
+    return { ok: false, message: res.description || 'Failed to post session start banner' };
+  }
+
+  // Immediately fire Signal #1 right after posting the Session Started banner
+  const firstSignal = await triggerImmediateChannelSignal(updated.chat_id, {
+    silentIfNone: true,
+    allowSessionFallback: true,
+  });
+
+  if (firstSignal.ok) {
+    return {
+      ok: true,
+      message: `🚀 Session STARTED (${gapLabel}) & 1st signal posted in ${updated.title}!`,
+    };
+  }
+  return {
+    ok: true,
+    message: `🚀 Session STARTED (${gapLabel}) in ${updated.title} — continuous scanner is running.`,
+  };
+}
+
+export async function closeChannelSession(
+  chatId: string,
+): Promise<{ ok: boolean; message: string }> {
+  const ch = getSignalChannel(chatId);
+  if (!ch) return { ok: false, message: 'Channel not found' };
+
+  const numericChatId = Number(ch.chat_id);
+  const nowMs = Date.now();
+  const startOfDayMs = Date.UTC(
+    new Date(nowMs).getUTCFullYear(),
+    new Date(nowMs).getUTCMonth(),
+    new Date(nowMs).getUTCDate(),
+  );
+  const sinceMs = ch.session_started_at && ch.session_started_at > 0 ? ch.session_started_at : startOfDayMs;
+  const stats = getChannelSessionStats(ch.chat_id, sinceMs);
+
+  updateSignalChannelSettings(ch.chat_id, { enabled: 0, session_started_at: null });
+
+  if (!ch.is_admin || !Number.isFinite(numericChatId)) {
+    return { ok: true, message: `🏁 Session closed for ${ch.title}` };
+  }
+
+  const map = getEmojiMap();
+  const brandIcon = ce('brand', '🏁', map);
+  const resIcon = ce('results', '📈', map);
+  const crownIcon = ce('crown', '🏆', map);
+  const bdTime = new Date(nowMs + 6 * 3600_000).toISOString().slice(11, 16) + ' BD';
+  const totalWins = stats.directWins + stats.mtgWins;
+  const wrText = stats.winRatePct !== null ? `${stats.winRatePct}%` : 'N/A';
+
+  const text = [
+    `<b>${brandIcon} TRADER EYASIN X PRO · SESSION CLOSED</b>`,
+    '',
+    `🔴 <b>Status:</b> <code>SESSION COMPLETED (AUTO OFF)</code> · 🕒 <b>Closed:</b> <code>${bdTime}</code>`,
+    `${resIcon} <b>Total Signals:</b> <code>${stats.total}</code>`,
+    `✅ <b>Total Wins:</b> <code>${totalWins}</code> (<code>${stats.directWins}</code> Direct + <code>${stats.mtgWins}</code> MTG)`,
+    `❌ <b>Losses:</b> <code>${stats.losses}</code> · ➖ <b>Draws:</b> <code>${stats.draws}</code>`,
+    `${crownIcon} <b>Session Win Rate:</b> <code>${wrText}</code>`,
+    '',
+    `<blockquote>🛡 <b>Stay Disciplined!</b> Book your profits & wait for the next live session announcement.</blockquote>`,
+    '👨🏻‍💻 <b>Admin:</b> @tradereyasin7',
+  ].join('\n');
+
+  const res = await callTelegramApiRaw('sendMessage', {
+    chat_id: numericChatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  });
+
+  if (!res.ok) {
+    return { ok: false, message: `Auto signal stopped, but recap send failed: ${res.description || 'error'}` };
+  }
+  return { ok: true, message: `🏁 Session CLOSED (${totalWins}W/${stats.losses}L) & auto signals turned OFF for ${ch.title}` };
+}
+
 async function runChannelAutoSignalTick(): Promise<void> {
   if (channelTickRunning || !getBotToken() || !isNxeConfigured()) return;
   const activeChannels = listActiveSignalChannels();
@@ -2628,8 +2862,15 @@ async function runChannelAutoSignalTick(): Promise<void> {
 
   const nowMs = Date.now();
   const dueChannels = activeChannels.filter((ch) => {
-    const gapMs = Math.max(1, ch.interval_min) * 60_000;
-    return !ch.last_signal_at || nowMs - ch.last_signal_at >= gapMs;
+    if (!ch.last_signal_at) return true;
+    if (ch.interval_min <= 0) {
+      // Sequential (After Result) mode: wait until previous signal finishes, then fire next immediately
+      const maxPendingAgeSec = Math.max(180, ch.tf_sec * 3 + 60);
+      return !hasPendingChannelSignal(ch.chat_id, maxPendingAgeSec) && nowMs - ch.last_signal_at >= 6000;
+    }
+    // Fixed interval mode (1m fires every ~54-60s cleanly without drift skipping a minute)
+    const targetGapMs = ch.interval_min === 1 ? 54_000 : ch.interval_min * 60_000 - 4_000;
+    return nowMs - ch.last_signal_at >= targetGapMs;
   });
   if (dueChannels.length === 0) return;
 
@@ -2679,13 +2920,25 @@ async function runChannelAutoSignalTick(): Promise<void> {
       }
 
       analyses.sort(compareBestAnalysis);
-      const qualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
-      if (qualified.length === 0) continue;
+      const strictQualified = analyses.filter((a) => a.qualified && a.direction !== 'NEUTRAL');
+      const continuousFallback = analyses.filter(
+        (a) =>
+          a.direction !== 'NEUTRAL' &&
+          a.freshness.fresh &&
+          a.completeness.valid &&
+          a.payout >= Math.max(60, config.min_payout - 10) &&
+          a.score >= Math.max(58, config.min_score - 14),
+      );
+      const candidates = strictQualified.length > 0 ? strictQualified : continuousFallback;
+      if (candidates.length === 0) continue;
 
       for (const ch of chList) {
-        const chosen = qualified.find((a) => a.symbol !== ch.last_symbol) ?? qualified[0];
+        // Re-verify channel wasn't closed mid-scan
+        const latestCh = getSignalChannel(ch.chat_id);
+        if (!latestCh || latestCh.enabled !== 1 || latestCh.is_admin !== 1) continue;
+        const chosen = candidates.find((a) => a.symbol !== latestCh.last_symbol) ?? candidates[0];
         if (!chosen) continue;
-        await deliverChannelSignal(ch, chosen);
+        await deliverChannelSignal(latestCh, chosen);
       }
     }
   } catch (err) {
@@ -2702,7 +2955,7 @@ async function notifyOwnersChannelActivated(ch: SignalChannelRow): Promise<void>
   const text = [
     `<blockquote><b>📢 Channel Auto Signal Started Automatically!</b>`,
     `📌 <b>Channel:</b> ${escapeHtml(ch.title)} (<code>${escapeHtml(handle)}</code>)`,
-    `⚙️ <b>Setup:</b> <code>${escapeHtml(formatTimeframeLabel(ch.tf_sec).toUpperCase())}</code> · <code>${escapeHtml(ch.market_filter)}</code> · Every <code>${ch.interval_min}m</code> · <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct'}</code></blockquote>`,
+    `⚙️ <b>Setup:</b> <code>${escapeHtml(formatTimeframeLabel(ch.tf_sec).toUpperCase())}</code> · <code>${escapeHtml(ch.market_filter)}</code> · <code>${escapeHtml(formatChannelIntervalLabel(ch.interval_min))}</code> · <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct'}</code></blockquote>`,
     '',
     '<i>Bot was promoted to Channel Admin — automatic live signals &amp; WIN/LOSS results are now running 24/7!</i>',
   ].join('\n');
@@ -2781,7 +3034,7 @@ export async function addOrVerifyTelegramChannel(
   if (newlyActivated) {
     await sendOrEditMessage(chat.id, buildChannelWelcomeText(channel), buildChannelInlineMarkup());
     void notifyOwnersChannelActivated(channel);
-    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true });
+    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true, allowSessionFallback: true });
   }
 
   return { ok: true, channel, newlyActivated };
@@ -2828,7 +3081,7 @@ async function handleMyChatMemberUpdate(update: TelegramUpdate): Promise<void> {
   if (newlyActivated) {
     await sendOrEditMessage(chat.id, buildChannelWelcomeText(channel), buildChannelInlineMarkup());
     await notifyOwnersChannelActivated(channel);
-    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true });
+    void triggerImmediateChannelSignal(channel.chat_id, { silentIfNone: true, allowSessionFallback: true });
   } else if (!isAdmin && existing && existing.is_admin === 1) {
     const owners = getBotOwnerIds();
     for (const ownerId of owners) {
@@ -2888,10 +3141,10 @@ async function sendAdminChannelsList(
   } else {
     lines.push('');
     for (const ch of channels) {
-      const stateBadge = !ch.is_admin ? '🔒 Need Admin' : ch.enabled ? '🟢 LIVE AUTO' : '⏸ Paused';
+      const stateBadge = !ch.is_admin ? '🔒 Need Admin' : ch.enabled ? '🟢 LIVE 24/7' : '⏸ Paused';
       const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
       lines.push(
-        `• <b>${escapeHtml(ch.title)}</b> — <code>${stateBadge}</code> · <code>${tfLabel}</code> · <code>${ch.market_filter}</code> · <code>${ch.interval_min}m</code> · Sent: <code>${ch.signals_sent}</code>`,
+        `• <b>${escapeHtml(ch.title)}</b> — <code>${stateBadge}</code> · <code>${tfLabel}</code> · <code>${ch.market_filter}</code> · <code>${escapeHtml(formatChannelIntervalLabel(ch.interval_min))}</code> · Sent: <code>${ch.signals_sent}</code>`,
       );
       rows.push([
         {
@@ -2927,16 +3180,21 @@ async function sendAdminChannelDetail(
   }
 
   const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
-  const statusText = !ch.is_admin ? '🔒 Needs Bot Admin' : ch.enabled ? '🟢 LIVE AUTO ON' : '⏸ Paused';
+  const statusText = !ch.is_admin
+    ? '🔒 Needs Bot Admin'
+    : ch.enabled
+      ? '🟢 LIVE 24/7 (Runs Until Close)'
+      : '⏸ Off / Paused';
   const lastAt = ch.last_signal_at
     ? new Date(ch.last_signal_at).toISOString().slice(11, 16) + ' UTC'
     : 'Never';
+  const gapText = formatChannelIntervalLabel(ch.interval_min);
 
   const lines = [
     `<blockquote><b>📢 ${escapeHtml(ch.title)}</b>`,
     `🆔 <b>Chat ID:</b> <code>${escapeHtml(ch.chat_id)}</code>${ch.username ? ` (<code>@${escapeHtml(ch.username)}</code>)` : ''}`,
     `⚡ <b>Status:</b> <code>${statusText}</code> · <b>Sent:</b> <code>${ch.signals_sent}</code> · <b>Last:</b> <code>${lastAt}</code>`,
-    `⚙️ <b>Config:</b> <code>${tfLabel}</code> · <code>${ch.market_filter}</code> · Gap <code>${ch.interval_min}m</code> · <code>${ch.allow_mtg ? 'MTG 1' : 'Direct'}</code> · Results <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
+    `⚙️ <b>Config:</b> <code>${tfLabel}</code> · <code>${ch.market_filter}</code> · Pace <code>${escapeHtml(gapText)}</code> · <code>${ch.allow_mtg ? 'MTG 1' : 'Direct'}</code> · Results <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
   ];
 
   if (ch.last_error) {
@@ -2949,14 +3207,38 @@ async function sendAdminChannelDetail(
   const rows: TgInlineBtn[][] = [
     [
       {
-        text: ch.enabled && ch.is_admin ? '⏸ Pause Auto Signal' : '▶ Start Auto Signal',
+        text: '🚀 Start Session',
+        callback_data: `ADMIN:CH_START_SESSION:${ch.chat_id}`,
+        style: 'success',
+      },
+      {
+        text: '🏁 Close Session',
+        callback_data: `ADMIN:CH_CLOSE_SESSION:${ch.chat_id}`,
+        style: 'danger',
+      },
+    ],
+    [
+      {
+        text: '🟢 Send UP (CALL)',
+        callback_data: `ADMIN:CH_UP:${ch.chat_id}`,
+        style: 'success',
+      },
+      {
+        text: '🔴 Send DOWN (PUT)',
+        callback_data: `ADMIN:CH_DOWN:${ch.chat_id}`,
+        style: 'danger',
+      },
+    ],
+    [
+      {
+        text: ch.enabled && ch.is_admin ? '⏸ Pause Auto' : '▶ Auto ON',
         callback_data: `ADMIN:CH_TOGGLE:${ch.chat_id}`,
         style: ch.enabled && ch.is_admin ? 'danger' : 'success',
       },
       {
-        text: '⚡ Send Signal Now',
+        text: '⚡ Auto Signal Now',
         callback_data: `ADMIN:CH_NOW:${ch.chat_id}`,
-        style: 'success',
+        style: 'primary',
       },
     ],
     [
@@ -2971,9 +3253,9 @@ async function sendAdminChannelDetail(
       { text: ch.market_filter === 'REAL' ? '✓ REAL' : 'REAL', callback_data: `ADMIN:CH_MKT:${ch.chat_id}:REAL`, style: ch.market_filter === 'REAL' ? 'success' : 'primary' },
     ],
     [
+      { text: ch.interval_min === 0 ? '✓ After Result' : '🔄 After Result', callback_data: `ADMIN:CH_INT:${ch.chat_id}:0`, style: ch.interval_min === 0 ? 'success' : 'primary' },
       { text: ch.interval_min === 1 ? '✓ 1m' : '1m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:1`, style: ch.interval_min === 1 ? 'success' : 'primary' },
       { text: ch.interval_min === 2 ? '✓ 2m' : '2m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:2`, style: ch.interval_min === 2 ? 'success' : 'primary' },
-      { text: ch.interval_min === 3 ? '✓ 3m' : '3m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:3`, style: ch.interval_min === 3 ? 'success' : 'primary' },
       { text: ch.interval_min === 5 ? '✓ 5m' : '5m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:5`, style: ch.interval_min === 5 ? 'success' : 'primary' },
       { text: ch.interval_min === 10 ? '✓ 10m' : '10m', callback_data: `ADMIN:CH_INT:${ch.chat_id}:10`, style: ch.interval_min === 10 ? 'success' : 'primary' },
     ],
@@ -3134,6 +3416,10 @@ async function handleOwnerCustomEmojiMessage(
 
 function getCallbackTouchToast(data: string): string | undefined {
   if (data === 'ADMIN:CHANNELS') return '📢 Loading Channels...';
+  if (data.startsWith('ADMIN:CH_START_SESSION:')) return '🚀 Starting session & announcing...';
+  if (data.startsWith('ADMIN:CH_CLOSE_SESSION:')) return '🏁 Closing session & sending recap...';
+  if (data.startsWith('ADMIN:CH_UP:')) return '🟢 Scanning best UP (CALL) signal...';
+  if (data.startsWith('ADMIN:CH_DOWN:')) return '🔴 Scanning best DOWN (PUT) signal...';
   if (data.startsWith('ADMIN:CH_NOW:')) return '⚡ Scanning & broadcasting signal...';
   if (data.startsWith('ADMIN:CH_VERIFY:')) return '🔄 Checking bot admin status...';
   if (data.startsWith('ADMIN:CH')) return '📢 Updating channel...';
@@ -3154,6 +3440,26 @@ function getCallbackTouchToast(data: string): string | undefined {
   return undefined;
 }
 
+function ackCallbackQueryImmediately(cq?: TelegramUpdate['callback_query']): void {
+  if (!cq?.id || answeredCallbackIds.has(cq.id)) return;
+  answeredCallbackIds.add(cq.id);
+  if (answeredCallbackIds.size > 500) {
+    const first = answeredCallbackIds.values().next().value;
+    if (first !== undefined) answeredCallbackIds.delete(first);
+  }
+  const tgId = cq.from?.id ? String(cq.from.id) : '';
+  const data = cq.data || '';
+  const isOwnerScoped = data.startsWith('ADMIN:') || data === 'TOOL:ADMIN' || data === 'TOOL:EMOJIS';
+  const toast = isOwnerScoped
+    ? (tgId && isBotOwner(tgId) ? getCallbackTouchToast(data) : undefined)
+    : getCallbackTouchToast(data);
+
+  void callTelegramApiRaw('answerCallbackQuery', {
+    callback_query_id: cq.id,
+    ...(toast ? { text: toast, show_alert: false } : {}),
+  });
+}
+
 export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
   if (update.my_chat_member) {
     await handleMyChatMemberUpdate(update);
@@ -3167,6 +3473,8 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
 
   if (update.callback_query && update.callback_query.from) {
     const cq = update.callback_query;
+    ackCallbackQueryImmediately(cq);
+
     const fromUser = update.callback_query.from;
     const tgId = String(fromUser.id);
     const chatId = cq.message?.chat?.id ?? fromUser.id;
@@ -3179,15 +3487,6 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       username: fromUser.username ?? null,
       first_name: fromUser.first_name ?? null,
       last_name: fromUser.last_name ?? null,
-    });
-
-    const toast = data.startsWith('ADMIN:') || data === 'TOOL:ADMIN' || data === 'TOOL:EMOJIS'
-      ? (isBotOwner(tgId) ? getCallbackTouchToast(data) : undefined)
-      : getCallbackTouchToast(data);
-
-    void callTelegramApiRaw('answerCallbackQuery', {
-      callback_query_id: cq.id,
-      ...(toast ? { text: toast, show_alert: false } : {}),
     });
 
     try {
@@ -3323,13 +3622,19 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
               );
             } else {
               const nextEnabled = ch.enabled ? 0 : 1;
-              updateSignalChannelSettings(ch.chat_id, { enabled: nextEnabled });
+              updateSignalChannelSettings(ch.chat_id, {
+                enabled: nextEnabled,
+                session_started_at: nextEnabled ? (ch.session_started_at ?? Date.now()) : null,
+              });
+              if (nextEnabled) {
+                void runChannelAutoSignalTick();
+              }
               await sendAdminChannelDetail(
                 chatId,
                 user,
                 ch.chat_id,
                 editMsgId,
-                nextEnabled ? 'Auto Signal STARTED' : 'Auto Signal PAUSED',
+                nextEnabled ? '🟢 Auto Signal STARTED (Running 24/7)' : '⏸ Auto Signal OFF',
               );
             }
           }
@@ -3396,10 +3701,42 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
           }
           return;
         }
+        if (action === 'CH_START_SESSION') {
+          const channelId = parts[2];
+          if (channelId) {
+            const res = await startChannelSession(channelId);
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId, res.message);
+          }
+          return;
+        }
+        if (action === 'CH_CLOSE_SESSION') {
+          const channelId = parts[2];
+          if (channelId) {
+            const res = await closeChannelSession(channelId);
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId, res.message);
+          }
+          return;
+        }
+        if (action === 'CH_UP') {
+          const channelId = parts[2];
+          if (channelId) {
+            const res = await triggerDirectionalChannelSignal(channelId, 'CALL');
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId, res.message);
+          }
+          return;
+        }
+        if (action === 'CH_DOWN') {
+          const channelId = parts[2];
+          if (channelId) {
+            const res = await triggerDirectionalChannelSignal(channelId, 'PUT');
+            await sendAdminChannelDetail(chatId, user, channelId, editMsgId, res.message);
+          }
+          return;
+        }
         if (action === 'CH_NOW') {
           const channelId = parts[2];
           if (channelId) {
-            const res = await triggerImmediateChannelSignal(channelId);
+            const res = await triggerImmediateChannelSignal(channelId, { allowSessionFallback: true });
             await sendAdminChannelDetail(chatId, user, channelId, editMsgId, res.message);
           }
           return;
@@ -3790,6 +4127,9 @@ async function pollLoop() {
       if (Array.isArray(res.result)) {
         for (const u of res.result) {
           pollingOffset = Math.max(pollingOffset, u.update_id + 1);
+          if (u.callback_query) {
+            ackCallbackQueryImmediately(u.callback_query);
+          }
           const chatId =
             u.callback_query?.message?.chat?.id ??
             u.callback_query?.from?.id ??
@@ -3813,13 +4153,16 @@ async function pollLoop() {
 }
 
 async function processAutoTradeResults(): Promise<void> {
-  if (!getBotToken()) return;
+  if (autoResultRunning || !getBotToken()) return;
+  autoResultRunning = true;
+  let settledChannelSignal = false;
   try {
     await verifyAllPendingSignals();
     const settled = getUnnotifiedSettledTelegramSignals();
     for (const sig of settled) {
       if (!sig.tg_chat_id) continue;
       if (sig.channel_id) {
+        settledChannelSignal = true;
         const ch = getSignalChannel(sig.channel_id);
         if (ch && ch.post_results === 0) {
           markSignalTelegramResultSent(sig.id);
@@ -3832,6 +4175,11 @@ async function processAutoTradeResults(): Promise<void> {
     }
   } catch {
     // ignore transient loop failure
+  } finally {
+    autoResultRunning = false;
+  }
+  if (settledChannelSignal) {
+    void runChannelAutoSignalTick();
   }
 }
 
@@ -3966,14 +4314,14 @@ export async function initTelegramBot(): Promise<void> {
     autoResultTimerStarted = true;
     setInterval(() => {
       void processAutoTradeResults();
-    }, 15000);
+    }, 6000);
   }
 
   if (!channelTickTimerStarted) {
     channelTickTimerStarted = true;
     setInterval(() => {
       void runChannelAutoSignalTick();
-    }, 20000);
+    }, 5000);
   }
 }
 

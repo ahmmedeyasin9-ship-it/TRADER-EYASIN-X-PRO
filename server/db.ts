@@ -97,6 +97,7 @@ export interface SignalChannelRow {
   last_symbol: string | null;
   signals_sent: number;
   last_error: string | null;
+  session_started_at?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -252,7 +253,7 @@ db.exec(`
     enabled INTEGER NOT NULL DEFAULT 0,
     tf_sec INTEGER NOT NULL DEFAULT 60,
     market_filter TEXT NOT NULL DEFAULT 'ALL',
-    interval_min INTEGER NOT NULL DEFAULT 3,
+    interval_min INTEGER NOT NULL DEFAULT 1,
     allow_mtg INTEGER NOT NULL DEFAULT 1,
     post_results INTEGER NOT NULL DEFAULT 1,
     last_signal_at INTEGER,
@@ -298,6 +299,24 @@ if (!signalColNames.has('hidden_in_history')) {
 }
 if (!signalColNames.has('channel_id')) {
   db.exec('ALTER TABLE signals ADD COLUMN channel_id TEXT');
+}
+
+const channelCols = db.prepare('PRAGMA table_info(signal_channels)').all() as Array<{ name: string }>;
+const channelColNames = new Set(channelCols.map((c) => c.name));
+if (!channelColNames.has('session_started_at')) {
+  db.exec('ALTER TABLE signal_channels ADD COLUMN session_started_at INTEGER');
+}
+
+const channel1mMigrated = db
+  .prepare("SELECT value FROM bot_settings WHERE key = 'channel_default_1m_v1'")
+  .get() as { value: string } | undefined;
+if (!channel1mMigrated) {
+  db.prepare('UPDATE signal_channels SET interval_min = 1 WHERE interval_min = 3').run();
+  db.prepare(`
+    INSERT INTO bot_settings (key, value, updated_at)
+    VALUES ('channel_default_1m_v1', '1', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(Date.now());
 }
 
 db.prepare(`
@@ -1143,7 +1162,7 @@ export function upsertSignalChannel(input: {
       chat_id, username, title, chat_type, added_by_tg_id, is_admin, enabled,
       tf_sec, market_filter, interval_min, allow_mtg, post_results,
       last_signal_at, last_symbol, signals_sent, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 60, 'ALL', 3, 1, 1, NULL, NULL, 0, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 60, 'ALL', 1, 1, 1, NULL, NULL, 0, ?, ?, ?)
   `).run(
     cleanId,
     input.username ?? null,
@@ -1175,6 +1194,7 @@ export function updateSignalChannelSettings(
     post_results?: number;
     is_admin?: number;
     last_error?: string | null;
+    session_started_at?: number | null;
   },
 ): SignalChannelRow | null {
   const existing = getSignalChannel(chatId);
@@ -1194,20 +1214,100 @@ export function updateSignalChannelSettings(
       : existing.market_filter;
   const nextInterval =
     typeof patch.interval_min === 'number' && Number.isFinite(patch.interval_min)
-      ? Math.max(1, Math.min(60, Math.round(patch.interval_min)))
+      ? Math.max(0, Math.min(60, Math.round(patch.interval_min)))
       : existing.interval_min;
   const nextMtg = typeof patch.allow_mtg === 'number' ? (patch.allow_mtg ? 1 : 0) : existing.allow_mtg;
   const nextPostResults = typeof patch.post_results === 'number' ? (patch.post_results ? 1 : 0) : existing.post_results;
   const nextError = patch.last_error !== undefined ? patch.last_error : existing.last_error;
+  const nextSessionStartedAt =
+    patch.session_started_at !== undefined ? patch.session_started_at : (existing.session_started_at ?? null);
 
   db.prepare(`
     UPDATE signal_channels
     SET is_admin = ?, enabled = ?, tf_sec = ?, market_filter = ?, interval_min = ?,
-        allow_mtg = ?, post_results = ?, last_error = ?, updated_at = ?
+        allow_mtg = ?, post_results = ?, last_error = ?, session_started_at = ?, updated_at = ?
     WHERE chat_id = ?
-  `).run(nextIsAdmin, nextEnabled, nextTf, nextFilter, nextInterval, nextMtg, nextPostResults, nextError, Date.now(), chatId);
+  `).run(
+    nextIsAdmin,
+    nextEnabled,
+    nextTf,
+    nextFilter,
+    nextInterval,
+    nextMtg,
+    nextPostResults,
+    nextError,
+    nextSessionStartedAt,
+    Date.now(),
+    chatId,
+  );
 
   return getSignalChannel(chatId);
+}
+
+export interface ChannelSessionStats {
+  total: number;
+  directWins: number;
+  mtgWins: number;
+  losses: number;
+  draws: number;
+  pending: number;
+  winRatePct: number | null;
+}
+
+export function getChannelSessionStats(chatId: string, sinceMs = 0): ChannelSessionStats {
+  const row = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status = 'ACCURATE' THEN 1 ELSE 0 END), 0) AS direct_wins,
+        COALESCE(SUM(CASE WHEN status = 'MTG_1_ACCURATE' THEN 1 ELSE 0 END), 0) AS mtg_wins,
+        COALESCE(SUM(CASE WHEN status = 'UNSUCCESSFUL' THEN 1 ELSE 0 END), 0) AS losses,
+        COALESCE(SUM(CASE WHEN status = 'DRAW' THEN 1 ELSE 0 END), 0) AS draws,
+        COALESCE(SUM(CASE WHEN status = 'PENDING_VERIFICATION' THEN 1 ELSE 0 END), 0) AS pending
+      FROM signals
+      WHERE channel_id = ? AND created_at >= ?
+    `)
+    .get(chatId, sinceMs) as {
+    total: number;
+    direct_wins: number;
+    mtg_wins: number;
+    losses: number;
+    draws: number;
+    pending: number;
+  };
+
+  const directWins = Number(row?.direct_wins ?? 0);
+  const mtgWins = Number(row?.mtg_wins ?? 0);
+  const losses = Number(row?.losses ?? 0);
+  const draws = Number(row?.draws ?? 0);
+  const pending = Number(row?.pending ?? 0);
+  const total = Number(row?.total ?? 0);
+  const decided = directWins + mtgWins + losses;
+  const winRatePct = decided > 0 ? Math.round(((directWins + mtgWins) / decided) * 1000) / 10 : null;
+
+  return {
+    total,
+    directWins,
+    mtgWins,
+    losses,
+    draws,
+    pending,
+    winRatePct,
+  };
+}
+
+export function hasPendingChannelSignal(channelId: string, maxAgeSec = 300): boolean {
+  const minCreatedAt = Date.now() - Math.max(60, maxAgeSec) * 1000;
+  const row = db
+    .prepare(`
+      SELECT id FROM signals
+      WHERE channel_id = ?
+        AND status = 'PENDING_VERIFICATION'
+        AND created_at >= ?
+      LIMIT 1
+    `)
+    .get(channelId, minCreatedAt);
+  return Boolean(row);
 }
 
 export function markChannelSignalDispatched(chatId: string, symbol: string): void {
