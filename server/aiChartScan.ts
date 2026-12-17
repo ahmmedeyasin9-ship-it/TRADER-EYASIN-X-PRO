@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { analyzeMarketCandles } from './analyzer.ts';
 import { getScannerConfig } from './db.ts';
 import { fetchCandles, fetchMarkets, isNxeConfigured } from './nxeClient.ts';
@@ -30,6 +30,7 @@ export interface AiChartScanResult {
   entryAdvice: string;
   summary: string;
   engineUsed: 'GEMINI_AI' | 'LOCAL_QUANT_ENGINE';
+  modelUsed?: string;
   geminiStatus: 'ACTIVE' | 'QUOTA_EXCEEDED' | 'NOT_CONFIGURED' | 'LOCAL_SELECTED' | 'FALLBACK_ERROR';
   fallbackNotice?: string;
   strategyHighlights?: string[];
@@ -64,6 +65,21 @@ function classifyGeminiFailure(err: unknown): {
   };
 }
 
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('503') ||
+    lower.includes('502') ||
+    lower.includes('500') ||
+    lower.includes('high demand') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('timeout') ||
+    lower.includes('econnreset')
+  );
+}
+
 async function runLocalChartAnalysis(params: {
   base64Data: string;
   optionalSymbol?: string;
@@ -74,13 +90,11 @@ async function runLocalChartAnalysis(params: {
 }): Promise<AiChartScanResult> {
   const { optionalSymbol, optionalTfSec, localMetrics, geminiStatus, fallbackNotice } = params;
 
-  // Validate screenshot payload
   const cleanBase64 = params.base64Data.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
   if (!cleanBase64 || cleanBase64.length < 100) {
     throw new Error('Uploaded image appears empty or invalid.');
   }
 
-  // If browser pixel scan found no candlestick visual signature AND no live pair selected
   if (localMetrics && !localMetrics.looksLikeChart && !optionalSymbol) {
     return {
       direction: 'NEUTRAL',
@@ -99,7 +113,6 @@ async function runLocalChartAnalysis(params: {
     };
   }
 
-  // Visual Pixel Engine scoring (runs purely locally without Gemini API)
   let visualBull = 0;
   let visualBear = 0;
   const highlights: string[] = [];
@@ -130,7 +143,6 @@ async function runLocalChartAnalysis(params: {
     }
   }
 
-  // Optional live 60-strategy cross-check if user picked a pair (or live feed available)
   let liveDiag = null;
   if (optionalSymbol && isNxeConfigured()) {
     try {
@@ -190,7 +202,7 @@ async function runLocalChartAnalysis(params: {
         combinedDir === 'NEUTRAL'
           ? 'Wait for clearer BOS / candle confirmation before entering.'
           : `Enter ${combinedDir} at next ${liveDiag.timeframeLabel.toUpperCase()} candle open (${liveDiag.indicators.psychologyState}).`,
-      summary: `Built-in Local Quant Engine combined screenshot candle structure with live 15-strategy confluence (${liveDiag.supportingEvidence.slice(0, 2).join(' · ')}).`,
+      summary: `Built-in Local Quant Engine combined screenshot candle structure with live 60-strategy confluence (${liveDiag.supportingEvidence.slice(0, 2).join(' · ')}).`,
       engineUsed: 'LOCAL_QUANT_ENGINE',
       geminiStatus,
       fallbackNotice,
@@ -198,7 +210,6 @@ async function runLocalChartAnalysis(params: {
     };
   }
 
-  // Pure Visual Screenshot Local Analysis (works 100% standalone even offline from live pair selection)
   const diff = Math.abs(visualBull - visualBear);
   const direction: 'CALL' | 'PUT' | 'NEUTRAL' =
     diff < 8 ? 'NEUTRAL' : visualBull > visualBear ? 'CALL' : 'PUT';
@@ -256,6 +267,128 @@ async function runLocalChartAnalysis(params: {
   };
 }
 
+const CHART_SCAN_SCHEMA = {
+  type: 'object',
+  properties: {
+    direction: {
+      type: 'string',
+      enum: ['CALL', 'PUT', 'NEUTRAL'],
+    },
+    confidence: {
+      type: 'integer',
+    },
+    detectedPair: {
+      type: 'string',
+    },
+    detectedTimeframe: {
+      type: 'string',
+    },
+    trend: {
+      type: 'string',
+    },
+    pattern: {
+      type: 'string',
+    },
+    supportResistance: {
+      type: 'string',
+    },
+    entryAdvice: {
+      type: 'string',
+    },
+    summary: {
+      type: 'string',
+    },
+    strategyHighlights: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+  },
+  required: [
+    'direction',
+    'confidence',
+    'detectedPair',
+    'detectedTimeframe',
+    'trend',
+    'pattern',
+    'supportResistance',
+    'entryAdvice',
+    'summary',
+  ],
+};
+
+let hydrogenHighDemandUntilMs = 0;
+
+async function invokeGeminiVisionChartScan(params: {
+  ai: GoogleGenAI;
+  model: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+  mimeType: string;
+  cleanBase64: string;
+  prompt: string;
+}): Promise<AiChartScanResult> {
+  const { ai, model, mimeType, cleanBase64, prompt } = params;
+  const timeoutMs = model === 'gemini-4-hydrogen' ? 9500 : 18000;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const callPromise = ai.interactions.create({
+    model,
+    system_instruction:
+      'You are an institutional binary/FX technical chart analyst. Respond ONLY with strict valid JSON matching the requested schema.',
+    input: [
+      {
+        type: 'image',
+        mime_type: mimeType,
+        data: cleanBase64,
+      },
+      {
+        type: 'text',
+        text: prompt,
+      },
+    ],
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: CHART_SCAN_SCHEMA,
+    },
+    ...(model === 'gemini-4-hydrogen' ? { generation_config: { thinking_level: 'low' as const } } : {}),
+    store: false,
+  });
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${model} timeout after ${timeoutMs}ms (503 high demand)`));
+    }, timeoutMs);
+  });
+
+  const interaction = await Promise.race([callPromise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+
+  const text = interaction.output_text?.trim();
+  if (!text) {
+    throw new Error(`Empty response returned by ${model}.`);
+  }
+
+  const parsed = JSON.parse(text) as AiChartScanResult;
+  const conf = Number.isFinite(parsed.confidence) ? Math.max(0, Math.min(100, Math.round(parsed.confidence))) : 50;
+  const dir = parsed.direction === 'CALL' || parsed.direction === 'PUT' ? parsed.direction : 'NEUTRAL';
+
+  return {
+    direction: dir,
+    confidence: conf,
+    detectedPair: parsed.detectedPair || 'Detected Chart',
+    detectedTimeframe: parsed.detectedTimeframe || '1M',
+    trend: parsed.trend || 'Mixed structure',
+    pattern: parsed.pattern || 'Price action bars',
+    supportResistance: parsed.supportResistance || 'Key level watch',
+    entryAdvice: parsed.entryAdvice || 'Wait for candle open confirmation.',
+    summary: parsed.summary || 'Gemini Vision analysis completed.',
+    engineUsed: 'GEMINI_AI',
+    modelUsed: model,
+    geminiStatus: 'ACTIVE',
+    strategyHighlights: Array.isArray(parsed.strategyHighlights) ? parsed.strategyHighlights.slice(0, 6) : undefined,
+  };
+}
+
 export async function analyzeChartScreenshotWithFallback(params: {
   base64Data: string;
   mimeType: string;
@@ -269,7 +402,6 @@ export async function analyzeChartScreenshotWithFallback(params: {
     throw new Error('Uploaded image appears empty or invalid.');
   }
 
-  // Explicit Local Engine mode selected by user
   if (params.engineMode === 'LOCAL') {
     return runLocalChartAnalysis({
       base64Data: params.base64Data,
@@ -306,121 +438,60 @@ export async function analyzeChartScreenshotWithFallback(params: {
   });
 
   const prompt = [
-    'You are an institutional technical chart analyst for short-term OTC & FX binary/options candlestick charts.',
-    'Inspect the uploaded trading chart screenshot using all 15 A-to-Z trading pillars:',
-    '1. Technical Analysis & multi-indicator confluence',
-    '2. Fundamental/Session context (if pair & volatility spikes visible)',
-    '3. Price Action (impulsive vs corrective legs, wick rejections)',
-    '4. Market Structure (HH/HL, LH/LL, BOS, CHoCH)',
-    '5. Support & Resistance zones',
-    '6. Trend Strength & Moving Averages (EMA/SMA slopes if plotted)',
-    '7. Candlestick Patterns (Engulfing, Pin Bar, Morning/Evening Star, Marubozu, Doji)',
-    '8. Volume / Candle size expansion cues',
-    '9. Momentum Oscillators (RSI / MACD / Stochastic if visible on chart)',
-    '10. Bollinger Bands / Channels if plotted',
-    '11. Fibonacci retracement pullbacks on recent swing',
-    '12. Volatility & Market Psychology (FOMO exhaustion vs clean pullback)',
+    'Analyze this short-term OTC & FX binary candlestick chart screenshot across multi-strategy price action pillars:',
+    '1. Market Structure (HH/HL, LH/LL, BOS, CHoCH)',
+    '2. Support & Resistance zones and round-number traps',
+    '3. Trend Strength & Moving Averages (EMA/SMA slopes if plotted)',
+    '4. Candlestick Patterns (Engulfing, Pin Bar, Morning/Evening Star, Marubozu, Doji, wick absorption)',
+    '5. Momentum Oscillators (RSI / MACD / Stochastic / Bollinger Bands if visible)',
+    '6. OTC Exhaustion vs Clean Continuation setup',
+    params.optionalSymbol ? `Target asset hint: ${params.optionalSymbol}.` : '',
     'Return CALL (up), PUT (down), or NEUTRAL (if non-chart or indecisive), calibrated confidence (0-100), and concise strategy highlights.',
     'If the uploaded image is NOT a financial chart, return direction = "NEUTRAL", confidence = 0, and explain clearly in summary.',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: [
-        {
-          inlineData: {
-            mimeType: allowedMime,
-            data: cleanBase64,
-          },
-        },
-        { text: prompt },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            direction: {
-              type: Type.STRING,
-              enum: ['CALL', 'PUT', 'NEUTRAL'],
-            },
-            confidence: {
-              type: Type.INTEGER,
-            },
-            detectedPair: {
-              type: Type.STRING,
-            },
-            detectedTimeframe: {
-              type: Type.STRING,
-            },
-            trend: {
-              type: Type.STRING,
-            },
-            pattern: {
-              type: Type.STRING,
-            },
-            supportResistance: {
-              type: Type.STRING,
-            },
-            entryAdvice: {
-              type: Type.STRING,
-            },
-            summary: {
-              type: Type.STRING,
-            },
-            strategyHighlights: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-          },
-          required: [
-            'direction',
-            'confidence',
-            'detectedPair',
-            'detectedTimeframe',
-            'trend',
-            'pattern',
-            'supportResistance',
-            'entryAdvice',
-            'summary',
-          ],
-        },
-      },
-    });
+  const now = Date.now();
+  const models: Array<'gemini-4-hydrogen' | 'gemini-3.5-flash-lite'> =
+    now < hydrogenHighDemandUntilMs
+      ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
 
-    const text = response.text?.trim();
-    if (!text) {
-      throw new Error('Empty response returned by Gemini model.');
+  let lastError: unknown = null;
+  for (const model of models) {
+    try {
+      const result = await invokeGeminiVisionChartScan({
+        ai,
+        model,
+        mimeType: allowedMime,
+        cleanBase64,
+        prompt,
+      });
+      if (params.optionalSymbol && result.detectedPair === 'Detected Chart') {
+        result.detectedPair = params.optionalSymbol;
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (model === 'gemini-4-hydrogen' && isRetryableGeminiError(err)) {
+        // Remember brief 503 high-demand window for 2 minutes so next scan doesn't stall
+        hydrogenHighDemandUntilMs = Date.now() + 2 * 60 * 1000;
+      }
+      if (/api_key_invalid|permission_denied|401|403/i.test(msg)) {
+        break;
+      }
     }
-
-    const parsed = JSON.parse(text) as AiChartScanResult;
-    const conf = Number.isFinite(parsed.confidence) ? Math.max(0, Math.min(100, Math.round(parsed.confidence))) : 50;
-    const dir = parsed.direction === 'CALL' || parsed.direction === 'PUT' ? parsed.direction : 'NEUTRAL';
-
-    return {
-      direction: dir,
-      confidence: conf,
-      detectedPair: parsed.detectedPair || params.optionalSymbol || 'Detected Chart',
-      detectedTimeframe: parsed.detectedTimeframe || '1M',
-      trend: parsed.trend || 'Mixed structure',
-      pattern: parsed.pattern || 'Price action bars',
-      supportResistance: parsed.supportResistance || 'Key level watch',
-      entryAdvice: parsed.entryAdvice || 'Wait for candle open confirmation.',
-      summary: parsed.summary || 'Gemini Vision analysis completed.',
-      engineUsed: 'GEMINI_AI',
-      geminiStatus: 'ACTIVE',
-      strategyHighlights: Array.isArray(parsed.strategyHighlights) ? parsed.strategyHighlights.slice(0, 6) : undefined,
-    };
-  } catch (err) {
-    const failure = classifyGeminiFailure(err);
-    return runLocalChartAnalysis({
-      base64Data: params.base64Data,
-      optionalSymbol: params.optionalSymbol,
-      optionalTfSec: params.optionalTfSec,
-      localMetrics: params.localMetrics,
-      geminiStatus: failure.status,
-      fallbackNotice: failure.notice,
-    });
   }
+
+  const failure = classifyGeminiFailure(lastError);
+  return runLocalChartAnalysis({
+    base64Data: params.base64Data,
+    optionalSymbol: params.optionalSymbol,
+    optionalTfSec: params.optionalTfSec,
+    localMetrics: params.localMetrics,
+    geminiStatus: failure.status,
+    fallbackNotice: failure.notice,
+  });
 }

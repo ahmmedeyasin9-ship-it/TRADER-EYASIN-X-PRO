@@ -30,6 +30,7 @@ import {
   getUserStats,
   getUserTodayOutcomeSummary,
   hasPendingChannelSignal,
+  incrementUserAiScanCount,
   insertSignal,
   listActiveSignalChannels,
   listSignalChannels,
@@ -51,6 +52,7 @@ import {
   type UserRow,
 } from './db.ts';
 import { claimAdminPasscode, getAdminClaimStatus, verifyAdminPasscode } from './auth.ts';
+import { analyzeChartScreenshotWithFallback } from './aiChartScan.ts';
 import { fetchCandles, fetchMarkets, fetchMultiCandles, isNxeConfigured } from './nxeClient.ts';
 import {
   analyzeMarketCandles,
@@ -221,6 +223,14 @@ export interface TelegramUpdate {
     from?: TelegramUserObj;
     message_id?: number;
     text?: string;
+    caption?: string;
+    photo?: Array<{
+      file_id: string;
+      file_unique_id?: string;
+      width?: number;
+      height?: number;
+      file_size?: number;
+    }>;
     entities?: TgMessageEntity[];
     forward_from_chat?: TelegramChatObj;
     forward_origin?: {
@@ -795,6 +805,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
     ],
     [
       makeBtn('volatility', 'News Direction', '📰', 'TOOL:NEWS', 'primary', map),
+      makeBtn('future', 'AI Chart Scan', '🤖', 'TOOL:AISCAN', 'primary', map),
     ],
     [
       makeBtn(
@@ -2417,6 +2428,33 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
     return;
   }
 
+  if (tool === 'AISCAN') {
+    const aiMiniUrl = getMiniAppTabUrl('AISCAN');
+    const isPaid = isMembershipActive(user) || isBotOwner(user.telegram_id);
+    const body =
+      lang === 'bn'
+        ? [
+            `<blockquote><b>🤖 GEMINI AI CHART SCAN</b>`,
+            isPaid
+              ? `আপনার যেকোনো ট্রেডিং চার্টের স্ক্রিনশট <b>সরাসরি এই চ্যাটে ছবি হিসেবে পাঠান</b> — আমাদের Gemini Vision AI + 60-Strategy ইঞ্জিন সাথে সাথে ডিরেকশন (` +
+                `CALL / PUT), ট্রেন্ড, প্যাটার্ন এবং S/R লেভেল বলে দেবে!</blockquote>`
+              : `এটি একটি <b>Pro ফিচার</b>। Weekly ($7) বা Monthly ($15) প্ল্যান অ্যাক্টিভ করলে চ্যাটে ছবি পাঠিয়ে সরাসরি Gemini AI Chart Scan ব্যবহার করতে পারবেন।</blockquote>`,
+          ].join('\n')
+        : [
+            `<blockquote><b>🤖 GEMINI AI CHART SCAN</b>`,
+            isPaid
+              ? `Send any trading chart screenshot <b>as a photo right here in chat</b> and Gemini Vision AI will scan candlestick patterns, S/R levels, and CALL/PUT direction instantly!</blockquote>`
+              : `This is a <b>Pro feature</b>. Activate Weekly ($7) or Monthly ($15) to scan chart screenshots directly in chat.</blockquote>`,
+          ].join('\n');
+    const aiKeyboard: TgInlineBtn[][] = [
+      ...(aiMiniUrl ? [[{ text: '🤖 Open AI Scan in Mini App', web_app: { url: aiMiniUrl }, style: 'primary' as const }]] : []),
+      ...(!isPaid ? [[makeBtn('crown', lang === 'bn' ? 'প্রো প্ল্যান দেখুন' : 'View Pro Plans', '👑', 'TOOL:PLANS', 'success', map)]] : []),
+      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+    ];
+    await sendOrEditMessage(chatId, body, { inline_keyboard: aiKeyboard }, editMessageId);
+    return;
+  }
+
   if (tool === 'PAIR') {
     await handlePairInsight(chatId, user, undefined, editMessageId);
     return;
@@ -3985,6 +4023,7 @@ function getCallbackTouchToast(data: string): string | undefined {
   if (data === 'TOOL:AUTO') return '⚡ Launching Auto #1 Scanner...';
   if (data === 'TOOL:FUTURE') return '🔮 Launching Future AI...';
   if (data === 'TOOL:NEWS') return '📰 Checking Live Economic News...';
+  if (data === 'TOOL:AISCAN') return '🤖 AI Chart Scan Ready';
   if (data === 'TOOL:ADMIN' || data === 'ADMIN:HOME') return '🛡 Admin Panel';
   if (data === 'TOOL:EMOJIS') return '✨ Opening Premium Emoji Studio...';
   if (data.startsWith('SCAN_AUTO:')) return '⚡ Scanning #1 setup...';
@@ -4432,10 +4471,9 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   }
 
   const msg = update?.message;
-  if (!msg || !msg.chat || !msg.from || typeof msg.text !== 'string') return;
+  if (!msg || !msg.chat || !msg.from) return;
   if (msg.chat.type && msg.chat.type !== 'private') return;
 
-  const text = msg.text.trim();
   const tgId = String(msg.from.id);
   const user = upsertTelegramUser({
     telegram_id: tgId,
@@ -4448,6 +4486,111 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   if (msg.message_id) {
     reactTelegramMessage(msg.chat.id, msg.message_id, '⚡');
   }
+
+  // Handle chart screenshot photos sent directly to the bot using Gemini Vision AI
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    const map = getEmojiMap();
+    if (!isMembershipActive(user) && !isBotOwner(tgId)) {
+      await sendMembershipGateMessage(msg.chat.id, user, lang, 'PRO_TOOL');
+      return;
+    }
+    const token = getBotToken();
+    const bestPhoto = msg.photo[msg.photo.length - 1];
+    if (!token || !bestPhoto?.file_id) {
+      await sendOrEditMessage(msg.chat.id, '⚠️ Unable to read uploaded photo.');
+      return;
+    }
+    const statusId = await animateTouchFrame(
+      msg.chat.id,
+      undefined,
+      lang === 'bn'
+        ? '🤖 <b>Gemini Vision AI চার্ট স্ক্রিনশট স্ক্যান করছে...</b>\n<code>[█████░░░░░] 55%</code>'
+        : '🤖 <b>Gemini Vision AI scanning chart screenshot...</b>\n<code>[█████░░░░░] 55%</code>',
+    );
+    try {
+      const fileMeta = await callTelegramApi<{ file_path?: string }>('getFile', { file_id: bestPhoto.file_id });
+      if (!fileMeta?.file_path) {
+        throw new Error('Could not download Telegram photo file.');
+      }
+      const imgRes = await fetch(`https://api.telegram.org/file/bot${token}/${fileMeta.file_path}`);
+      if (!imgRes.ok) {
+        throw new Error(`Telegram file download failed (${imgRes.status})`);
+      }
+      const arrBuf = await imgRes.arrayBuffer();
+      const base64 = Buffer.from(arrBuf).toString('base64');
+      const ext = fileMeta.file_path.toLowerCase();
+      const mimeType = ext.endsWith('.png') ? 'image/png' : ext.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+      const captionHint = (msg.caption || '').trim().toUpperCase().match(/\b[A-Z]{6}(?:_?OTC)?\b/)?.[0];
+
+      const analysis = await analyzeChartScreenshotWithFallback({
+        base64Data: base64,
+        mimeType,
+        engineMode: 'AUTO',
+        optionalSymbol: captionHint,
+        optionalTfSec: 60,
+      });
+      incrementUserAiScanCount(tgId);
+
+      const dirBadge =
+        analysis.direction === 'CALL'
+          ? '🟢 CALL ▲'
+          : analysis.direction === 'PUT'
+            ? '🔴 PUT ▼'
+            : '⚪ NEUTRAL';
+      const engineBadge =
+        analysis.engineUsed === 'GEMINI_AI'
+          ? `✨ GEMINI VISION AI (${escapeHtml(analysis.modelUsed || 'gemini')})`
+          : '⚙️ LOCAL QUANT ENGINE';
+      const highlightsBlock =
+        analysis.strategyHighlights && analysis.strategyHighlights.length > 0
+          ? `\n\n<b>📌 Key Points:</b>\n${analysis.strategyHighlights.slice(0, 4).map((h) => `• ${escapeHtml(h)}`).join('\n')}`
+          : '';
+      const noticeLine = analysis.fallbackNotice
+        ? `\n\nℹ️ <i>${escapeHtml(analysis.fallbackNotice)}</i>`
+        : '';
+
+      const replyHtml = [
+        `<b>🤖 AI CHART SCAN RESULT</b>`,
+        `⚡ <b>Engine:</b> <code>${engineBadge}</code>`,
+        '',
+        `📊 <b>Pair &amp; TF:</b> <code>${escapeHtml(analysis.detectedPair)} · ${escapeHtml(analysis.detectedTimeframe)}</code>`,
+        `🎯 <b>Direction:</b> <b>${dirBadge}</b> (<code>${analysis.confidence}%</code>)`,
+        `📈 <b>Trend:</b> <code>${escapeHtml(analysis.trend)}</code>`,
+        `🕯 <b>Pattern:</b> <code>${escapeHtml(analysis.pattern)}</code>`,
+        `📍 <b>S/R:</b> <code>${escapeHtml(analysis.supportResistance)}</code>`,
+        `⏱ <b>Entry:</b> <code>${escapeHtml(analysis.entryAdvice)}</code>`,
+        '',
+        `<blockquote>🧠 ${escapeHtml(analysis.summary)}${highlightsBlock}</blockquote>${noticeLine}`,
+      ].join('\n');
+
+      const aiMiniUrl = getMiniAppTabUrl('AISCAN');
+      await sendOrEditMessage(
+        msg.chat.id,
+        replyHtml,
+        {
+          inline_keyboard: [
+            ...(aiMiniUrl ? [[{ text: '🤖 Open AI Scan in Mini App', web_app: { url: aiMiniUrl }, style: 'primary' as const }]] : []),
+            [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+          ],
+        },
+        statusId,
+      );
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Unable to analyze chart photo.';
+      await sendOrEditMessage(
+        msg.chat.id,
+        `⚠️ <b>AI Chart Scan Failed:</b> ${escapeHtml(errMsg)}`,
+        {
+          inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
+        },
+        statusId,
+      );
+    }
+    return;
+  }
+
+  if (typeof msg.text !== 'string') return;
+  const text = msg.text.trim();
 
   try {
     // Owner-only /admin command (claims passcode on first setup if unclaimed, or verifies existing passcode)
