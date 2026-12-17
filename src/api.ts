@@ -7,6 +7,7 @@ import type {
   DailySignalQuota,
   EconomicCalendarResponse,
   FutureBatchResponse,
+  GeminiDiagnosticSnapshot,
   LiveCandlesResponse,
   MarketInfo,
   MembershipPlan,
@@ -282,14 +283,27 @@ export const api = {
     ),
 
   adminGetConfig: () =>
-    requestJson<{ ok: true; config: ScannerConfigFull }>('/api/admin/config', {}, 'admin'),
+    requestJson<{ ok: true; config: ScannerConfigFull; gemini?: GeminiDiagnosticSnapshot }>('/api/admin/config', {}, 'admin'),
 
   adminUpdateConfig: (patch: Partial<ScannerConfigFull>) =>
-    requestJson<{ ok: true; config: ScannerConfigFull }>(
+    requestJson<{ ok: true; config: ScannerConfigFull; gemini?: GeminiDiagnosticSnapshot }>(
       '/api/admin/config',
       { method: 'PUT', body: JSON.stringify(patch) },
       'admin',
     ),
+
+  adminTestGemini: () =>
+    requestJson<{
+      ok: boolean;
+      configured: boolean;
+      keyStatus: GeminiDiagnosticSnapshot['keyStatus'];
+      model?: string;
+      latencyMs?: number;
+      errorCode?: string;
+      message: string;
+      replyPreview?: string;
+      gemini?: GeminiDiagnosticSnapshot;
+    }>('/api/admin/gemini-test', { method: 'POST' }, 'admin'),
 
   adminGetCustomEmojis: () =>
     requestJson<{
@@ -364,6 +378,17 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ slot }) },
       'admin',
     ),
+
+  adminAutoFillCustomEmojis: (onlyEmpty = false) =>
+    requestJson<{
+      ok: true;
+      totalSlots: number;
+      filledCount: number;
+      newlyUpdated: number;
+      packsUsed: string[];
+      lastEmojiError?: string | null;
+      emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
+    }>('/api/admin/custom-emojis/auto-fill', { method: 'POST', body: JSON.stringify({ only_empty: onlyEmpty }) }, 'admin'),
 
   adminResetCustomEmojis: () =>
     requestJson<{ ok: true; emojis: Record<string, { slot: string; emoji_id: string; fallback: string }> }>(

@@ -3851,15 +3851,161 @@ async function notifyUserMembershipActivated(targetTgId: string, plan: string, d
   );
 }
 
+function normalizeEmojiChar(raw: string): string {
+  return (raw || '').replace(/\uFE0F/g, '').trim();
+}
+
 function matchEmojiSlotByFallback(fallbackChar: string, alreadyUsed: Set<string>): string | null {
-  const clean = fallbackChar.trim();
+  const clean = normalizeEmojiChar(fallbackChar);
   for (const meta of BOT_EMOJI_SLOTS) {
     if (alreadyUsed.has(meta.slot)) continue;
-    if (meta.matchFallbacks.includes(clean)) {
+    const candidates = [meta.defaultFallback, ...meta.matchFallbacks].map(normalizeEmojiChar);
+    if (candidates.includes(clean)) {
       return meta.slot;
     }
   }
   return null;
+}
+
+const CURATED_CUSTOM_EMOJI_PACKS = [
+  'RestrictedEmoji',
+  'CrownMojis',
+  'Crypto_Emojis',
+  'cryptocurrency_tokens',
+  'TFE_Trade',
+  'EndCrypto',
+  'trade_crypto_by_fStikBot',
+  'EmojiAnimations',
+];
+
+export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
+  onlyEmptySlots?: boolean;
+}): Promise<{
+  totalSlots: number;
+  filledCount: number;
+  newlyUpdated: number;
+  packsUsed: string[];
+  emojis: Record<string, BotCustomEmojiRow>;
+}> {
+  if (!getBotToken()) {
+    throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+  }
+
+  const existing = getBotCustomEmojis();
+  const onlyEmpty = Boolean(opts?.onlyEmptySlots);
+  const missingCount = BOT_EMOJI_SLOTS.filter((s) => !/^\d{10,25}$/.test(existing[s.slot]?.emoji_id || '')).length;
+  if (onlyEmpty && missingCount === 0) {
+    return {
+      totalSlots: BOT_EMOJI_SLOTS.length,
+      filledCount: BOT_EMOJI_SLOTS.length,
+      newlyUpdated: 0,
+      packsUsed: [],
+      emojis: existing,
+    };
+  }
+
+  type StickerEntry = { custom_emoji_id: string; emoji: string; packName: string };
+  const byEmoji = new Map<string, StickerEntry[]>();
+  const allStickers: StickerEntry[] = [];
+  const packsUsed: string[] = [];
+
+  for (const packName of CURATED_CUSTOM_EMOJI_PACKS) {
+    try {
+      const res = await callTelegramApiRaw<{
+        sticker_type?: string;
+        stickers?: Array<{ custom_emoji_id?: string; emoji?: string }>;
+      }>('getStickerSet', { name: packName });
+      if (!res.ok || !res.result || !Array.isArray(res.result.stickers)) continue;
+      const customStickers = res.result.stickers.filter((s) => Boolean(s.custom_emoji_id));
+      if (customStickers.length === 0) continue;
+
+      packsUsed.push(packName);
+      for (const st of customStickers) {
+        if (!st.custom_emoji_id) continue;
+        const fb = (st.emoji || '✨').trim();
+        const entry: StickerEntry = { custom_emoji_id: st.custom_emoji_id, emoji: fb, packName };
+        allStickers.push(entry);
+        const norm = normalizeEmojiChar(fb);
+        const arr = byEmoji.get(norm) || [];
+        arr.push(entry);
+        byEmoji.set(norm, arr);
+      }
+
+      // Stop querying extra packs once every slot has an exact candidate match
+      const allMatched = BOT_EMOJI_SLOTS.every((slotMeta) => {
+        if (onlyEmpty && /^\d{10,25}$/.test(existing[slotMeta.slot]?.emoji_id || '')) return true;
+        const candidates = [slotMeta.defaultFallback, ...slotMeta.matchFallbacks].map(normalizeEmojiChar);
+        return candidates.some((c) => byEmoji.has(c));
+      });
+      if (allMatched) break;
+    } catch {
+      // continue to next pack
+    }
+  }
+
+  let newlyUpdated = 0;
+  const usedStickerIds = new Set<string>();
+
+  // Pass 1: semantic exact match per slot
+  for (const slotMeta of BOT_EMOJI_SLOTS) {
+    const cur = existing[slotMeta.slot];
+    if (onlyEmpty && cur && /^\d{10,25}$/.test(cur.emoji_id || '')) {
+      usedStickerIds.add(cur.emoji_id);
+      continue;
+    }
+    const candidates = [slotMeta.defaultFallback, ...slotMeta.matchFallbacks];
+    let matched: StickerEntry | null = null;
+    for (const candidate of candidates) {
+      const list = byEmoji.get(normalizeEmojiChar(candidate));
+      if (list && list.length > 0) {
+        matched = list.find((item) => !usedStickerIds.has(item.custom_emoji_id)) || list[0];
+        break;
+      }
+    }
+    if (matched) {
+      setBotCustomEmoji(slotMeta.slot, matched.custom_emoji_id, matched.emoji || slotMeta.defaultFallback);
+      usedStickerIds.add(matched.custom_emoji_id);
+      newlyUpdated += 1;
+    }
+  }
+
+  // Pass 2: fill any remaining slots with verified custom emojis so 100% of slots are populated
+  const afterPass1 = getBotCustomEmojis();
+  for (const slotMeta of BOT_EMOJI_SLOTS) {
+    const cur = afterPass1[slotMeta.slot];
+    if (cur && /^\d{10,25}$/.test(cur.emoji_id || '')) continue;
+    const fallbackPool = ['✨', '⚡', '💎', '🔥', '👑', '🚀', '📈', '🏆'];
+    let picked: StickerEntry | undefined;
+    for (const fb of fallbackPool) {
+      const list = byEmoji.get(normalizeEmojiChar(fb));
+      if (list && list.length > 0) {
+        picked = list.find((item) => !usedStickerIds.has(item.custom_emoji_id)) || list[0];
+        if (picked) break;
+      }
+    }
+    if (!picked) {
+      picked = allStickers.find((item) => !usedStickerIds.has(item.custom_emoji_id)) || allStickers[0];
+    }
+    if (picked) {
+      setBotCustomEmoji(slotMeta.slot, picked.custom_emoji_id, picked.emoji || slotMeta.defaultFallback);
+      usedStickerIds.add(picked.custom_emoji_id);
+      newlyUpdated += 1;
+    }
+  }
+
+  const finalMap = getBotCustomEmojis();
+  const filledCount = BOT_EMOJI_SLOTS.filter((s) => /^\d{10,25}$/.test(finalMap[s.slot]?.emoji_id || '')).length;
+  console.log(
+    `[Telegram Premium Emojis] Auto-populated ${filledCount}/${BOT_EMOJI_SLOTS.length} slots (updated=${newlyUpdated}) from packs: ${packsUsed.join(', ') || 'none'}`,
+  );
+
+  return {
+    totalSlots: BOT_EMOJI_SLOTS.length,
+    filledCount,
+    newlyUpdated,
+    packsUsed,
+    emojis: finalMap,
+  };
 }
 
 async function importCustomEmojiPack(packShortName: string): Promise<{ imported: number; total: number }> {
@@ -5299,6 +5445,9 @@ export async function initTelegramBot(): Promise<void> {
 
   // Pre-warm live ForexFactory Economic Calendar before first signal
   void getEconomicCalendar(false).catch(() => null);
+
+  // Auto-populate any empty Premium Emoji slots from verified Telegram emoji packs
+  void autoDiscoverAndPopulatePremiumEmojis({ onlyEmptySlots: true }).catch(() => null);
 
   // Owner chat-scoped commands (visible ONLY in the Owner's chat)
   await syncOwnerTelegramCommands();

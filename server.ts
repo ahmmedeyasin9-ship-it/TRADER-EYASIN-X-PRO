@@ -55,7 +55,12 @@ import {
   verifyAdminPasscode,
   verifyTelegramInitData,
 } from './server/auth.ts';
-import { analyzeChartScreenshotWithFallback, isGeminiConfigured } from './server/aiChartScan.ts';
+import {
+  analyzeChartScreenshotWithFallback,
+  getGeminiDiagnostics,
+  isGeminiConfigured,
+  testGeminiConnection,
+} from './server/aiChartScan.ts';
 import { getEconomicCalendar } from './server/newsService.ts';
 import {
   fetchCandles,
@@ -74,6 +79,7 @@ import {
 } from './server/analyzer.ts';
 import {
   addOrVerifyTelegramChannel,
+  autoDiscoverAndPopulatePremiumEmojis,
   bumpChannelSessionEpoch,
   closeChannelSession,
   getBotOwnerId,
@@ -152,6 +158,7 @@ async function createServer() {
       developer: '@tradereyasin7',
       nxeConfigured: isNxeConfigured(),
       geminiConfigured: isGeminiConfigured(),
+      gemini: getGeminiDiagnostics(),
       telegramBot: getTelegramBotStatus(),
       plans: MEMBERSHIP_PLANS,
       freeLimits: FREE_DAILY_LIMITS,
@@ -172,6 +179,7 @@ async function createServer() {
     res.json({
       ok: true,
       uptimeSec: Math.floor(process.uptime()),
+      gemini: getGeminiDiagnostics(),
       telegramBot: getTelegramBotStatus(),
     });
   });
@@ -1419,12 +1427,21 @@ async function createServer() {
   });
 
   app.get('/api/admin/config', requireAdminAuth, (_req, res) => {
-    res.json({ ok: true, config: getScannerConfig() });
+    res.json({ ok: true, config: getScannerConfig(), gemini: getGeminiDiagnostics() });
   });
 
   app.put('/api/admin/config', requireAdminAuth, (req, res) => {
     const config = updateScannerConfig(req.body || {});
-    res.json({ ok: true, config });
+    res.json({ ok: true, config, gemini: getGeminiDiagnostics() });
+  });
+
+  app.post('/api/admin/gemini-test', requireAdminAuth, async (_req, res) => {
+    try {
+      const result = await testGeminiConnection();
+      res.json({ ...result, gemini: getGeminiDiagnostics() });
+    } catch (err) {
+      handleApiError(res, err);
+    }
   });
 
   app.get('/api/admin/custom-emojis', requireAdminAuth, (_req, res) => {
@@ -1554,6 +1571,16 @@ async function createServer() {
         ...result,
         lastEmojiError: getTelegramBotStatus().lastEmojiError,
       });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/custom-emojis/auto-fill', requireAdminAuth, async (req, res) => {
+    try {
+      const onlyEmptySlots = Boolean(req.body?.only_empty);
+      const result = await autoDiscoverAndPopulatePremiumEmojis({ onlyEmptySlots });
+      res.json({ ok: true, ...result, lastEmojiError: getTelegramBotStatus().lastEmojiError });
     } catch (err) {
       handleApiError(res, err);
     }

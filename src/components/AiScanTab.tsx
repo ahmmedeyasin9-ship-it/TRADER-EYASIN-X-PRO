@@ -448,7 +448,9 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
                     : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
                 }`}
               >
-                {result.engineUsed === 'GEMINI_AI' ? 'GEMINI VISION AI' : 'LOCAL QUANT ENGINE'}
+                {result.engineUsed === 'GEMINI_AI'
+                  ? `GEMINI VISION (${result.modelUsed || 'gemini'})`
+                  : 'LOCAL QUANT ENGINE'}
               </span>
               <span className="text-xs font-mono font-semibold text-cyan-300 tabular-nums">
                 {result.confidence}% Confidence

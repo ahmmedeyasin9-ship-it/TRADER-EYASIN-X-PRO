@@ -299,9 +299,22 @@ export interface AiChartScanResult {
   entryAdvice: string;
   summary: string;
   engineUsed: 'GEMINI_AI' | 'LOCAL_QUANT_ENGINE';
+  modelUsed?: string;
   geminiStatus: 'ACTIVE' | 'QUOTA_EXCEEDED' | 'NOT_CONFIGURED' | 'LOCAL_SELECTED' | 'FALLBACK_ERROR';
   fallbackNotice?: string;
   strategyHighlights?: string[];
+}
+
+export interface GeminiDiagnosticSnapshot {
+  configured: boolean;
+  keyStatus: 'CONFIGURED' | 'MISSING' | 'PLACEHOLDER_OR_INVALID';
+  primaryModel: string;
+  fallbackModel: string;
+  lastCheckOk: boolean | null;
+  lastModelUsed: string | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  lastCheckedAt: number | null;
 }
 
 export interface FutureBatchEntry {
@@ -357,6 +370,7 @@ export interface PublicConfig {
   developer: string;
   nxeConfigured: boolean;
   geminiConfigured?: boolean;
+  gemini?: GeminiDiagnosticSnapshot;
   freeLimits?: {
     LIVE: number;
     FUTURE: number;

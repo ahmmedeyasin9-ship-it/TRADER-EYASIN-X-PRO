@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Lock, MessageSquare, Radio, RefreshCw, RotateCcw, Search, Send, Settings, ShieldAlert, Trash2, UserCheck } from 'lucide-react';
+import { Lock, MessageSquare, Radio, RefreshCw, RotateCcw, Search, Send, Settings, ShieldAlert, Sparkles, Trash2, UserCheck } from 'lucide-react';
 import { api, ApiError, getAdminToken, setAdminToken } from '../api';
 import type { TranslationDict } from '../i18n';
 import type {
@@ -7,6 +7,7 @@ import type {
   BotEmojiSlotMeta,
   BotMessageCategory,
   BotMessageTemplateItem,
+  GeminiDiagnosticSnapshot,
   MembershipPlan,
   PaymentRecord,
   ScannerConfigFull,
@@ -34,6 +35,9 @@ export function AdminView({ t, onMembershipChanged }: Props) {
   const [channelBusyId, setChannelBusyId] = useState<string | null>(null);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [scannerCfg, setScannerCfg] = useState<ScannerConfigFull | null>(null);
+  const [geminiDiag, setGeminiDiag] = useState<GeminiDiagnosticSnapshot | null>(null);
+  const [geminiTesting, setGeminiTesting] = useState(false);
+  const [geminiTestMsg, setGeminiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Emojis A-Z state
   const [emojiOwnerId, setEmojiOwnerId] = useState('');
@@ -130,6 +134,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
       setBotUsername(chRes.botUsername);
       setPayments(pRes.payments);
       setScannerCfg(cRes.config);
+      if (cRes.gemini) setGeminiDiag(cRes.gemini);
       setEmojiOwnerId(eRes.ownerTelegramId);
       setLastEmojiError(eRes.lastEmojiError ?? null);
       setEmojiSlots(eRes.slots);
@@ -239,9 +244,32 @@ export function AdminView({ t, onMembershipChanged }: Props) {
         payment_gateway_mode: scannerCfg.payment_gateway_mode,
       });
       setScannerCfg(res.config);
+      if (res.gemini) setGeminiDiag(res.gemini);
       setActionMsg('Analysis quality & payment settings updated.');
     } catch (err) {
       setActionMsg(err instanceof Error ? err.message : 'Failed to save config.');
+    }
+  };
+
+  const handleTestGemini = async () => {
+    setGeminiTesting(true);
+    setGeminiTestMsg(null);
+    try {
+      const res = await api.adminTestGemini();
+      if (res.gemini) setGeminiDiag(res.gemini);
+      setGeminiTestMsg({
+        ok: res.ok,
+        text: res.ok
+          ? `${res.message}${res.replyPreview ? ` (${res.replyPreview})` : ''}`
+          : res.message,
+      });
+    } catch (err) {
+      setGeminiTestMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Gemini connection check failed.',
+      });
+    } finally {
+      setGeminiTesting(false);
     }
   };
 
@@ -919,6 +947,73 @@ export function AdminView({ t, onMembershipChanged }: Props) {
               </button>
             </div>
           </form>
+
+          <div className="pt-4 border-t border-slate-800/80 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 text-blue-300">
+                  <Sparkles className="w-4 h-4" />
+                  <h3 className="text-sm font-semibold text-slate-100">Gemini Vision AI Engine</h3>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Primary: <span className="font-mono text-slate-300">{geminiDiag?.primaryModel || 'gemini-3.5-flash-lite'}</span>{' '}
+                  · Fallback: <span className="font-mono text-slate-300">{geminiDiag?.fallbackModel || 'gemini-4-hydrogen'}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={geminiTesting}
+                onClick={() => void handleTestGemini()}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-semibold text-xs flex items-center justify-center gap-2"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${geminiTesting ? 'animate-spin' : ''}`} />
+                <span>{geminiTesting ? 'Testing Gemini...' : 'Test Gemini Connection'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+              <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
+                <div className="text-slate-500">Environment Key</div>
+                <div className={`font-mono font-semibold mt-0.5 ${geminiDiag?.configured ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {geminiDiag?.keyStatus || 'UNKNOWN'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
+                <div className="text-slate-500">Last Live Result</div>
+                <div
+                  className={`font-mono font-semibold mt-0.5 ${
+                    geminiDiag?.lastCheckOk === true
+                      ? 'text-emerald-400'
+                      : geminiDiag?.lastCheckOk === false
+                        ? 'text-rose-400'
+                        : 'text-slate-400'
+                  }`}
+                >
+                  {geminiDiag?.lastCheckOk === true
+                    ? `ACTIVE (${geminiDiag.lastModelUsed || 'ok'})`
+                    : geminiDiag?.lastCheckOk === false
+                      ? geminiDiag.lastErrorCode || 'ERROR'
+                      : 'Not tested yet'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
+                <div className="text-slate-500">Where Key Is Managed</div>
+                <div className="text-slate-300 mt-0.5">Settings &gt; Secrets / Render Env</div>
+              </div>
+            </div>
+
+            {(geminiTestMsg || geminiDiag?.lastErrorMessage) && (
+              <div
+                className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                  geminiTestMsg?.ok
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                    : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                }`}
+              >
+                {geminiTestMsg ? geminiTestMsg.text : geminiDiag?.lastErrorMessage}
+              </div>
+            )}
+          </div>
         </section>
       )}
       {/* EMOJIS A-Z STUDIO TAB */}
@@ -931,7 +1026,34 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 Edit any normal emoji manually or attach a Telegram Premium <code className="text-slate-200">custom_emoji_id</code> across all {emojiSlots.length} bot &amp; button slots.
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={emojiBusy === 'AUTOFILL'}
+                onClick={() => {
+                  setEmojiBusy('AUTOFILL');
+                  setEmojiNotice(null);
+                  void api
+                    .adminAutoFillCustomEmojis(false)
+                    .then((res) => {
+                      setCustomEmojis(res.emojis);
+                      setLastEmojiError(res.lastEmojiError ?? null);
+                      setEmojiForceSlot(null);
+                      syncEmojiDrafts(emojiSlots, res.emojis);
+                      setEmojiNotice({
+                        kind: 'ok',
+                        text: `Auto-filled ${res.filledCount}/${res.totalSlots} slots from Telegram packs: ${res.packsUsed.join(', ') || 'curated packs'}!`,
+                      });
+                    })
+                    .catch((err) =>
+                      setEmojiNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Auto-fill failed.' }),
+                    )
+                    .finally(() => setEmojiBusy(null));
+                }}
+                className="min-h-[40px] px-3.5 rounded-lg bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 text-xs font-medium whitespace-nowrap disabled:opacity-50"
+              >
+                {emojiBusy === 'AUTOFILL' ? 'Finding Emojis...' : 'Auto-Find & Set All 38'}
+              </button>
               <button
                 type="button"
                 disabled={emojiBusy === 'TEST'}
