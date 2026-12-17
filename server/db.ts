@@ -247,6 +247,13 @@ db.exec(`
     updated_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS bot_message_templates (
+    key TEXT PRIMARY KEY,
+    text_en TEXT NOT NULL,
+    text_bn TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS signal_channels (
     chat_id TEXT PRIMARY KEY,
     username TEXT,
@@ -1060,31 +1067,44 @@ export function adminRejectPayment(paymentId: number, processedBy: string): Paym
 export interface BotEmojiSlotMeta {
   slot: string;
   label: string;
+  usedIn: string;
   defaultFallback: string;
   matchFallbacks: string[];
 }
 
 export const BOT_EMOJI_SLOTS: BotEmojiSlotMeta[] = [
-  { slot: 'brand', label: '💎 Brand / Start Bot', defaultFallback: '💎', matchFallbacks: ['💎', '🚀', '✨', '💠'] },
-  { slot: 'crown', label: '👑 VIP / Get Unlimited', defaultFallback: '👑', matchFallbacks: ['👑', '🔥', '⭐', '🌟'] },
-  { slot: 'live', label: '⚡ Live Signal', defaultFallback: '⚡', matchFallbacks: ['⚡', '🌩', '💥'] },
-  { slot: 'auto', label: '🤖 Auto Signal', defaultFallback: '🤖', matchFallbacks: ['🤖', '🧠', '🛸'] },
-  { slot: 'future', label: '🔮 Future Signal', defaultFallback: '🔮', matchFallbacks: ['🔮', '🪄', '🌙'] },
-  { slot: 'checker', label: '🔍 Checker', defaultFallback: '🔍', matchFallbacks: ['🔍', '🔎', '🧪'] },
-  { slot: 'perf', label: '🏆 Performance', defaultFallback: '🏆', matchFallbacks: ['🏆', '🥇', '🎖'] },
-  { slot: 'volatility', label: '📊 Volatility', defaultFallback: '📊', matchFallbacks: ['📊', '📉', '📶'] },
-  { slot: 'pulse', label: '📡 Market Pulse', defaultFallback: '📡', matchFallbacks: ['📡', '📻', '🌐'] },
-  { slot: 'results', label: '📈 My Results', defaultFallback: '📈', matchFallbacks: ['📈', '💹', '🪙'] },
-  { slot: 'pair', label: '🎯 Pair Insight', defaultFallback: '🎯', matchFallbacks: ['🎯', '🧭', '📌'] },
-  { slot: 'payout', label: '💰 Live Payouts', defaultFallback: '💰', matchFallbacks: ['💰', '💵', '💸', '🤑'] },
-  { slot: 'settings', label: '⚙️ Settings', defaultFallback: '⚙️', matchFallbacks: ['⚙️', '⚙', '🔧', '🛠'] },
-  { slot: 'back', label: '🏠 Main Menu / Back', defaultFallback: '🏠', matchFallbacks: ['🏠', '⬅️', '🔙', '➡️'] },
-  { slot: 'win', label: '🏆 WIN Celebration', defaultFallback: '🏆', matchFallbacks: ['🏆', '🎉', '🥳', '✅'] },
-  { slot: 'loss', label: '💔 LOSS', defaultFallback: '💔', matchFallbacks: ['💔', '❌', '🥀'] },
-  { slot: 'call', label: '🟢 CALL / Up', defaultFallback: '🟢', matchFallbacks: ['🟢', '✅', '🟩', '⬆️'] },
-  { slot: 'put', label: '🔴 PUT / Down', defaultFallback: '🔴', matchFallbacks: ['🔴', '🔻', '🟥', '⬇️'] },
-  { slot: 'clock', label: '🕒 Entry Time', defaultFallback: '🕒', matchFallbacks: ['🕒', '⏱', '⏰', '⏳'] },
-  { slot: 'shield', label: '🛡 MTG Shield', defaultFallback: '🛡', matchFallbacks: ['🛡', '🛡️', '🔒'] },
+  { slot: 'brand', label: 'Brand / Start Bot', usedIn: 'Header, Start button, Signal & Result cards', defaultFallback: '💎', matchFallbacks: ['💎', '🚀', '✨', '💠'] },
+  { slot: 'crown', label: 'VIP / Unlimited Pro', usedIn: 'Get Unlimited button, Plans, Pro badge', defaultFallback: '👑', matchFallbacks: ['👑', '🔥', '⭐', '🌟'] },
+  { slot: 'live', label: 'Live Signal', usedIn: 'Live Signal button, Scanner loading bar', defaultFallback: '⚡', matchFallbacks: ['⚡', '🌩', '💥'] },
+  { slot: 'auto', label: 'Auto Signal', usedIn: 'Auto Signal button, Channel Broadcast', defaultFallback: '🤖', matchFallbacks: ['🤖', '🧠', '🛸'] },
+  { slot: 'future', label: 'Future Signal', usedIn: 'Future Signal button & HTF badge', defaultFallback: '🔮', matchFallbacks: ['🔮', '🪄', '🌙'] },
+  { slot: 'aiscan', label: 'AI Chart Scan', usedIn: 'AI Chart Scan button & Vision Scan result', defaultFallback: '📸', matchFallbacks: ['📸', '📷', '🤖', '👁️'] },
+  { slot: 'news', label: 'News Direction', usedIn: 'News Direction button, Signal news line, News header', defaultFallback: '📰', matchFallbacks: ['📰', '🗞', '🌐'] },
+  { slot: 'checker', label: 'Signal Checker', usedIn: 'Checker button & Result Verification', defaultFallback: '🔍', matchFallbacks: ['🔍', '🔎', '🧪'] },
+  { slot: 'perf', label: 'Performance / Trophy', usedIn: 'Bot Performance button & Accuracy stats', defaultFallback: '🏆', matchFallbacks: ['🏆', '🥇', '🎖'] },
+  { slot: 'volatility', label: 'Volatility / Asset', usedIn: 'Volatility button & Asset label', defaultFallback: '📊', matchFallbacks: ['📊', '📉', '📶'] },
+  { slot: 'pulse', label: 'Market Pulse', usedIn: 'Market Pulse button & Market select', defaultFallback: '📡', matchFallbacks: ['📡', '📻', '🌐'] },
+  { slot: 'results', label: 'Results / Trend', usedIn: 'My Results button & Trend label', defaultFallback: '📈', matchFallbacks: ['📈', '💹', '🪙'] },
+  { slot: 'pair', label: 'Pair Insight / Signal', usedIn: 'Pair Insight button & Signal direction line', defaultFallback: '🎯', matchFallbacks: ['🎯', '🧭', '📌'] },
+  { slot: 'payout', label: 'Payouts', usedIn: 'Live Payouts button & Payout line', defaultFallback: '💰', matchFallbacks: ['💰', '💵', '💸', '🤑'] },
+  { slot: 'settings', label: 'Settings', usedIn: 'Settings button & Setup status line', defaultFallback: '⚙️', matchFallbacks: ['⚙️', '⚙', '🔧', '🛠'] },
+  { slot: 'back', label: 'Main Menu / Back', usedIn: 'Main Menu, Back & Refresh buttons', defaultFallback: '🏠', matchFallbacks: ['🏠', '⬅️', '🔙', '➡️'] },
+  { slot: 'win', label: 'WIN Celebration', usedIn: 'WIN result card & Win stats', defaultFallback: '🏆', matchFallbacks: ['🏆', '🎉', '🥳', '✅'] },
+  { slot: 'mtg', label: 'MTG 1 WIN', usedIn: 'MTG 1 Recovery Win result card', defaultFallback: '🪙', matchFallbacks: ['🪙', '🎖', '🥈', '🔄'] },
+  { slot: 'loss', label: 'LOSS Result', usedIn: 'LOSS result card & Loss stats', defaultFallback: '💔', matchFallbacks: ['💔', '❌', '🥀'] },
+  { slot: 'draw', label: 'DRAW Result', usedIn: 'DRAW result card', defaultFallback: '⚖️', matchFallbacks: ['⚖️', '➖', '🤝'] },
+  { slot: 'call', label: 'CALL (Up)', usedIn: 'Green CALL signal & Bullish news', defaultFallback: '🟢', matchFallbacks: ['🟢', '✅', '🟩', '⬆️'] },
+  { slot: 'put', label: 'PUT (Down)', usedIn: 'Red PUT signal & Bearish news', defaultFallback: '🔴', matchFallbacks: ['🔴', '🔻', '🟥', '⬇️'] },
+  { slot: 'score', label: 'Score / Conviction', usedIn: 'Signal score & Sure Shot line', defaultFallback: '🔥', matchFallbacks: ['🔥', '💯', '⚡'] },
+  { slot: 'clock', label: 'Entry Time / TF', usedIn: 'Entry Time & Timeframe lines', defaultFallback: '🕒', matchFallbacks: ['🕒', '⏱', '⏰', '⏳'] },
+  { slot: 'shield', label: 'MTG Shield / Owner', usedIn: 'MTG label & Owner Admin button', defaultFallback: '🛡', matchFallbacks: ['🛡', '🛡️', '🔒'] },
+  { slot: 'analysis', label: 'Quant Analysis', usedIn: 'Signal & AI analysis quote block', defaultFallback: '🧠', matchFallbacks: ['🧠', '📐', '💡'] },
+  { slot: 'quota', label: 'Free Quota', usedIn: 'Free daily quota line on menu & signal', defaultFallback: '🆓', matchFallbacks: ['🆓', '🎫', '🎟'] },
+  { slot: 'warning', label: 'Warning / No Signal', usedIn: 'No Valid Signal & Limit reached alerts', defaultFallback: '⚠️', matchFallbacks: ['⚠️', '⛔', '🚫'] },
+  { slot: 'channel', label: 'Channel Auto Send', usedIn: 'Channel Auto Send button & Broadcasts', defaultFallback: '📢', matchFallbacks: ['📢', '📣', '📡'] },
+  { slot: 'developer', label: 'Developer Badge', usedIn: 'Developer credit line in all messages', defaultFallback: '👨‍💻', matchFallbacks: ['👨‍💻', '🧑‍💻', '💼'] },
+  { slot: 'money', label: 'Cash / Money', usedIn: 'WIN CASH IN banner decoration', defaultFallback: '💸', matchFallbacks: ['💸', '💵', '💰'] },
+  { slot: 'miniapp', label: 'Mini App Launch', usedIn: 'Open Mini App inline buttons', defaultFallback: '🚀', matchFallbacks: ['🚀', '📲', '🌐'] },
 ];
 
 export interface BotCustomEmojiRow {
@@ -1115,9 +1135,10 @@ export function extractCustomEmojiId(raw: string): string | null {
 }
 
 export function setBotCustomEmoji(slot: string, emojiId: string, fallback: string): void {
-  const cleanId = extractCustomEmojiId(emojiId);
-  const cleanFallback = (fallback || '✨').trim().slice(0, 8);
-  if (!cleanId) {
+  const trimmedId = (emojiId || '').trim();
+  const cleanId = trimmedId ? extractCustomEmojiId(trimmedId) : '';
+  const cleanFallback = (fallback || '✨').trim().slice(0, 12);
+  if (trimmedId && !cleanId) {
     throw new Error('Invalid Telegram custom_emoji_id format (expected 10–25 digits)');
   }
   db.prepare(`
@@ -1127,7 +1148,7 @@ export function setBotCustomEmoji(slot: string, emojiId: string, fallback: strin
       emoji_id = excluded.emoji_id,
       fallback = excluded.fallback,
       updated_at = excluded.updated_at
-  `).run(slot, cleanId, cleanFallback, Date.now());
+  `).run(slot, cleanId || '', cleanFallback || '✨', Date.now());
 }
 
 export function deleteBotCustomEmoji(slot: string): void {
@@ -1136,6 +1157,490 @@ export function deleteBotCustomEmoji(slot: string): void {
 
 export function resetBotCustomEmojis(): void {
   db.prepare('DELETE FROM bot_custom_emojis').run();
+}
+
+export type BotMessageCategory = 'BRAND' | 'BUTTONS' | 'SIGNALS' | 'RESULTS' | 'TOOLS' | 'PLANS';
+
+export interface BotMessageTemplateMeta {
+  key: string;
+  category: BotMessageCategory;
+  label: string;
+  description: string;
+  placeholders: string[];
+  defaultEn: string;
+  defaultBn: string;
+}
+
+export interface BotMessageTemplateCatalogItem extends BotMessageTemplateMeta {
+  text_en: string;
+  text_bn: string;
+  isCustomized: boolean;
+  updated_at: number | null;
+}
+
+export const BOT_MESSAGE_TEMPLATES: BotMessageTemplateMeta[] = [
+  {
+    key: 'brand_name',
+    category: 'BRAND',
+    label: 'Bot Brand Name',
+    description: 'Master brand title inserted wherever {brand} is used across menus and signals.',
+    placeholders: [],
+    defaultEn: 'TRADER EYASIN X PRO',
+    defaultBn: 'TRADER EYASIN X PRO',
+  },
+  {
+    key: 'developer_line',
+    category: 'BRAND',
+    label: 'Developer / Admin Signature Line',
+    description: 'Footer credit line inserted wherever {developer} appears.',
+    placeholders: ['{e:brand}', '{e:developer}'],
+    defaultEn: '{e:brand} <b>Developer:</b> {e:developer} @tradereyasin7',
+    defaultBn: '{e:brand} <b>Developer:</b> {e:developer} @tradereyasin7',
+  },
+  {
+    key: 'welcome_banner',
+    category: 'BRAND',
+    label: 'Start / Bottom-Bar Welcome Banner',
+    description: 'Sent when the user sends /start or taps Start Bot.',
+    placeholders: ['{e:brand}', '{brand}'],
+    defaultEn: '<b>{e:brand} {brand}</b>\n<i>✨ Quantum Engine Connected — Select a tool below.</i>',
+    defaultBn: '<b>{e:brand} {brand}</b>\n<i>✨ সিস্টেম কানেক্টেড — নিচের কন্ট্রোল প্যানেল থেকে শুরু করুন।</i>',
+  },
+  {
+    key: 'main_menu_card',
+    category: 'BRAND',
+    label: 'Main Menu Status Card',
+    description: 'Top summary card above the inline keyboard menu.',
+    placeholders: ['{e:brand}', '{brand}', '{plan_line}', '{setup_line}', '{today_line}', '{developer}'],
+    defaultEn: '<blockquote><b>{e:brand} {brand}</b>\n{plan_line}\n{setup_line}\n{today_line}\n{developer}</blockquote>',
+    defaultBn: '<blockquote><b>{e:brand} {brand}</b>\n{plan_line}\n{setup_line}\n{today_line}\n{developer}</blockquote>',
+  },
+  {
+    key: 'main_menu_prompt',
+    category: 'BRAND',
+    label: 'Main Menu Choose Tool Prompt',
+    description: 'Short prompt right above the tool buttons.',
+    placeholders: [],
+    defaultEn: '👇 <b>Choose a tool below:</b>',
+    defaultBn: '👇 <b>একটি টুল নির্বাচন করুন:</b>',
+  },
+  // BUTTONS
+  {
+    key: 'btn_start_bot',
+    category: 'BUTTONS',
+    label: 'Bottom Bar: Start Bot Button',
+    description: 'Bottom keyboard left button text.',
+    placeholders: [],
+    defaultEn: 'Start Bot',
+    defaultBn: 'Start Bot',
+  },
+  {
+    key: 'btn_get_unlimited',
+    category: 'BUTTONS',
+    label: 'Bottom Bar: Get Unlimited Button',
+    description: 'Bottom keyboard right button text.',
+    placeholders: [],
+    defaultEn: 'Get Unlimited',
+    defaultBn: 'Get Unlimited',
+  },
+  {
+    key: 'btn_open_miniapp',
+    category: 'BUTTONS',
+    label: 'Button: Open Mini App',
+    description: 'Main Mini App launch button label.',
+    placeholders: ['{e:miniapp}'],
+    defaultEn: '{e:miniapp} Open Mini App',
+    defaultBn: '{e:miniapp} Open Mini App',
+  },
+  {
+    key: 'btn_live_signal',
+    category: 'BUTTONS',
+    label: 'Button: Live Signal',
+    description: 'Main menu Live Signal button label.',
+    placeholders: [],
+    defaultEn: 'Live Signal',
+    defaultBn: 'Live Signal',
+  },
+  {
+    key: 'btn_auto_signal',
+    category: 'BUTTONS',
+    label: 'Button: Auto Signal',
+    description: 'Main menu Auto Signal button label.',
+    placeholders: [],
+    defaultEn: 'Auto Signal',
+    defaultBn: 'Auto Signal',
+  },
+  {
+    key: 'btn_future_signal',
+    category: 'BUTTONS',
+    label: 'Button: Future Signal',
+    description: 'Main menu Future Signal button label.',
+    placeholders: [],
+    defaultEn: 'Future Signal · HTF AI',
+    defaultBn: 'Future Signal · HTF AI',
+  },
+  {
+    key: 'btn_checker',
+    category: 'BUTTONS',
+    label: 'Button: Checker',
+    description: 'Main menu Checker button label.',
+    placeholders: [],
+    defaultEn: 'Checker',
+    defaultBn: 'Checker',
+  },
+  {
+    key: 'btn_perf',
+    category: 'BUTTONS',
+    label: 'Button: Bot Performance',
+    description: 'Main menu Bot Performance button label.',
+    placeholders: [],
+    defaultEn: 'Bot Performance',
+    defaultBn: 'Bot Performance',
+  },
+  {
+    key: 'btn_volatility',
+    category: 'BUTTONS',
+    label: 'Button: Volatility',
+    description: 'Main menu Volatility button label.',
+    placeholders: [],
+    defaultEn: 'Volatility',
+    defaultBn: 'Volatility',
+  },
+  {
+    key: 'btn_pulse',
+    category: 'BUTTONS',
+    label: 'Button: Market Pulse',
+    description: 'Main menu Market Pulse button label.',
+    placeholders: [],
+    defaultEn: 'Market Pulse',
+    defaultBn: 'Market Pulse',
+  },
+  {
+    key: 'btn_results',
+    category: 'BUTTONS',
+    label: 'Button: My Results',
+    description: 'Main menu My Results button label.',
+    placeholders: [],
+    defaultEn: 'My Results & Win/Loss',
+    defaultBn: 'My Results & Win/Loss',
+  },
+  {
+    key: 'btn_pair',
+    category: 'BUTTONS',
+    label: 'Button: Pair Insight',
+    description: 'Main menu Pair Insight button label.',
+    placeholders: [],
+    defaultEn: 'Pair Insight',
+    defaultBn: 'Pair Insight',
+  },
+  {
+    key: 'btn_payouts',
+    category: 'BUTTONS',
+    label: 'Button: Live Payouts',
+    description: 'Main menu Live Payouts button label.',
+    placeholders: [],
+    defaultEn: 'Live Payouts',
+    defaultBn: 'Live Payouts',
+  },
+  {
+    key: 'btn_news',
+    category: 'BUTTONS',
+    label: 'Button: News Direction',
+    description: 'Main menu News Direction button label.',
+    placeholders: [],
+    defaultEn: 'News Direction',
+    defaultBn: 'News Direction',
+  },
+  {
+    key: 'btn_aiscan',
+    category: 'BUTTONS',
+    label: 'Button: AI Chart Scan',
+    description: 'Main menu AI Chart Scan button label.',
+    placeholders: [],
+    defaultEn: 'AI Chart Scan',
+    defaultBn: 'AI Chart Scan',
+  },
+  {
+    key: 'btn_plans',
+    category: 'BUTTONS',
+    label: 'Button: Upgrade Unlimited Pro',
+    description: 'Main menu Upgrade Pro button label.',
+    placeholders: [],
+    defaultEn: 'Upgrade Unlimited Pro',
+    defaultBn: 'আনলিমিটেড প্রো প্ল্যান নিন',
+  },
+  // SIGNALS
+  {
+    key: 'scan_progress_1',
+    category: 'SIGNALS',
+    label: 'Scanner Progress Step 1',
+    description: 'Shown while initializing Auto / Future scan.',
+    placeholders: ['{e:live}', '{e:volatility}', '{market_filter}', '{quota}'],
+    defaultEn: '{e:live} <b>Initializing Quantum Scanner...</b>\n<code>[███░░░░░░░] 30%</code> · Syncing {market_filter} feed\n{e:volatility} {quota}',
+    defaultBn: '{e:live} <b>কোয়ান্টাম স্ক্যানার চালু হচ্ছে...</b>\n<code>[███░░░░░░░] 30%</code> · {market_filter} মার্কেট ফিড\n{e:volatility} {quota}',
+  },
+  {
+    key: 'scan_progress_2',
+    category: 'SIGNALS',
+    label: 'Scanner Progress Step 2',
+    description: 'Shown during deep 60-strategy scan.',
+    placeholders: ['{e:pulse}', '{count}'],
+    defaultEn: '{e:pulse} <b>Deep Scanning {count} Markets (60-Strategy + Real HTF)...</b>\n<code>[███████░░░] 75%</code> · SMC · Quant · OTC Algo Guard',
+    defaultBn: '{e:pulse} <b>{count}টি মার্কেট ডিপ-স্ক্যান হচ্ছে (60-Strategy + Real HTF)...</b>\n<code>[███████░░░] 75%</code> · SMC · Quant · OTC Algo Guard',
+  },
+  {
+    key: 'scan_locked',
+    category: 'SIGNALS',
+    label: 'Scanner Setup Locked Status',
+    description: 'Shown when #1 pair is selected and chart PNG is rendering.',
+    placeholders: ['{e:pair}', '{asset}'],
+    defaultEn: '{e:pair} <b>#1 Setup Locked: {asset}</b>\n<code>[██████████] 100%</code> · Rendering HD Chart...',
+    defaultBn: '{e:pair} <b>#1 সেরা সেটআপ লক হয়েছে: {asset}</b>\n<code>[██████████] 100%</code> · HD চার্ট তৈরি হচ্ছে...',
+  },
+  {
+    key: 'signal_card',
+    category: 'SIGNALS',
+    label: 'Bot Signal Card (Live / Auto / Manual / Future)',
+    description: 'Full Telegram caption posted with signal chart PNG.',
+    placeholders: ['{e:brand}', '{e:volatility}', '{e:pair}', '{e:results}', '{e:score}', '{e:payout}', '{e:clock}', '{e:shield}', '{e:analysis}', '{e:news}', '{brand}', '{mode}', '{asset}', '{signal}', '{trend}', '{score}', '{category}', '{agreed}', '{total_strategies}', '{payout}', '{price}', '{timeframe}', '{entry_time}', '{mtg}', '{id}', '{news}', '{analysis}', '{quota}', '{developer}'],
+    defaultEn: '<b>{e:brand} {brand} · {mode}</b>\n\n{e:volatility} <b>Asset:</b> <code>{asset}</code>\n{e:pair} <b>Signal:</b> <b>{signal}</b>\n{e:results} <b>Trend:</b> <code>{trend}</code>\n{e:score} <b>Score:</b> <code>{score}/100 ({category})</code> · <code>{agreed}/{total_strategies}</code>\n{e:payout} <b>Payout:</b> <code>{payout}%</code> · <b>Ref:</b> <code>{price}</code>\n{e:clock} <b>Timeframe:</b> <code>{timeframe}</code>\n{e:clock} <b>Entry Time:</b> <code>{entry_time}</code>\n{e:shield} <b>MTG:</b> <code>{mtg}</code> · <b>ID:</b> <code>{id}</code>\n{news}\n\n<blockquote>{e:analysis} <b>Analysis:</b> {analysis}</blockquote>\n{quota}\n{developer}',
+    defaultBn: '<b>{e:brand} {brand} · {mode}</b>\n\n{e:volatility} <b>Asset:</b> <code>{asset}</code>\n{e:pair} <b>Signal:</b> <b>{signal}</b>\n{e:results} <b>Trend:</b> <code>{trend}</code>\n{e:score} <b>Score:</b> <code>{score}/100 ({category})</code> · <code>{agreed}/{total_strategies}</code>\n{e:payout} <b>Payout:</b> <code>{payout}%</code> · <b>Ref:</b> <code>{price}</code>\n{e:clock} <b>Timeframe:</b> <code>{timeframe}</code>\n{e:clock} <b>Entry Time:</b> <code>{entry_time}</code>\n{e:shield} <b>MTG:</b> <code>{mtg}</code> · <b>ID:</b> <code>{id}</code>\n{news}\n\n<blockquote>{e:analysis} <b>Analysis:</b> {analysis}</blockquote>\n{quota}\n{developer}',
+  },
+  {
+    key: 'channel_signal_card',
+    category: 'SIGNALS',
+    label: 'Channel Auto Broadcast Signal Card',
+    description: 'Caption posted with auto-signals in connected Telegram Channels.',
+    placeholders: ['{e:brand}', '{e:crown}', '{e:volatility}', '{e:pair}', '{e:results}', '{e:score}', '{e:payout}', '{e:clock}', '{e:shield}', '{e:analysis}', '{e:news}', '{brand}', '{asset}', '{signal}', '{trend}', '{score}', '{category}', '{payout}', '{price}', '{timeframe}', '{entry_time}', '{mtg}', '{id}', '{news}', '{analysis}', '{developer}'],
+    defaultEn: '<b>{e:brand} {brand} · CHANNEL AUTO SIGNAL</b>\n\n{e:volatility} <b>Asset:</b> <code>{asset}</code>\n{e:pair} <b>Signal:</b> <b>{signal}</b>\n{e:results} <b>Trend:</b> <code>{trend}</code>\n{e:score} <b>Score:</b> <code>{score}/100 ({category})</code>\n{e:payout} <b>Payout:</b> <code>{payout}%</code> · <b>Ref:</b> <code>{price}</code>\n{e:clock} <b>Timeframe:</b> <code>{timeframe}</code>\n{e:clock} <b>Entry Time:</b> <code>{entry_time}</code>\n{e:shield} <b>MTG:</b> <code>{mtg}</code> · <b>ID:</b> <code>{id}</code>\n{e:news} <b>News Direction:</b> <code>{news}</code>\n\n<blockquote>{e:analysis} <b>Analysis:</b> {analysis}</blockquote>\n{e:crown} <b>Channel Broadcast:</b> <code>AUTO 24/7</code>\n{developer}',
+    defaultBn: '<b>{e:brand} {brand} · CHANNEL AUTO SIGNAL</b>\n\n{e:volatility} <b>Asset:</b> <code>{asset}</code>\n{e:pair} <b>Signal:</b> <b>{signal}</b>\n{e:results} <b>Trend:</b> <code>{trend}</code>\n{e:score} <b>Score:</b> <code>{score}/100 ({category})</code>\n{e:payout} <b>Payout:</b> <code>{payout}%</code> · <b>Ref:</b> <code>{price}</code>\n{e:clock} <b>Timeframe:</b> <code>{timeframe}</code>\n{e:clock} <b>Entry Time:</b> <code>{entry_time}</code>\n{e:shield} <b>MTG:</b> <code>{mtg}</code> · <b>ID:</b> <code>{id}</code>\n{e:news} <b>News Direction:</b> <code>{news}</code>\n\n<blockquote>{e:analysis} <b>Analysis:</b> {analysis}</blockquote>\n{e:crown} <b>Channel Broadcast:</b> <code>AUTO 24/7</code>\n{developer}',
+  },
+  {
+    key: 'channel_welcome',
+    category: 'SIGNALS',
+    label: 'Channel Activated Welcome Post',
+    description: 'Posted to a channel when Admin promotes bot and enables auto-signals.',
+    placeholders: ['{e:brand}', '{e:auto}', '{e:clock}', '{e:shield}', '{e:pulse}', '{brand}', '{channel_title}', '{tf}', '{market_filter}', '{pace}', '{mtg}', '{auto_results}', '{developer}'],
+    defaultEn: '<b>{e:brand} {brand} — CHANNEL AUTO SIGNAL ACTIVATED!</b>\n\n<blockquote>{e:auto} <b>Channel:</b> {channel_title}\n✅ <b>Status:</b> <code>LIVE AUTO SIGNAL ON (24/7)</code>\n{e:clock} <b>Setup:</b> <code>{tf}</code> · <code>{market_filter}</code> · <code>{pace}</code>\n{e:shield} <b>MTG:</b> <code>{mtg}</code> · <b>Auto Results:</b> <code>{auto_results}</code></blockquote>\n\n{e:pulse} <i>Qualified high-probability #1 setups and verified WIN/LOSS screenshots will auto-post here 24/7.</i>\n{developer}',
+    defaultBn: '<b>{e:brand} {brand} — CHANNEL AUTO SIGNAL ACTIVATED!</b>\n\n<blockquote>{e:auto} <b>Channel:</b> {channel_title}\n✅ <b>Status:</b> <code>LIVE AUTO SIGNAL ON (24/7)</code>\n{e:clock} <b>Setup:</b> <code>{tf}</code> · <code>{market_filter}</code> · <code>{pace}</code>\n{e:shield} <b>MTG:</b> <code>{mtg}</code> · <b>Auto Results:</b> <code>{auto_results}</code></blockquote>\n\n{e:pulse} <i>Qualified high-probability #1 setups and verified WIN/LOSS screenshots will auto-post here 24/7.</i>\n{developer}',
+  },
+  {
+    key: 'channel_session_start',
+    category: 'SIGNALS',
+    label: 'Channel Session Started Post',
+    description: 'Posted to a channel when Owner presses Start Session.',
+    placeholders: ['{e:brand}', '{e:call}', '{e:volatility}', '{e:shield}', '{e:clock}', '{e:live}', '{brand}', '{market_filter}', '{tf}', '{pace}', '{mtg}', '{started_at}', '{developer}'],
+    defaultEn: '<b>{e:brand} {brand} · SESSION STARTED</b>\n\n{e:call} <b>Status:</b> <code>LIVE 24/7 AUTO SIGNALS ON</code>\n{e:volatility} <b>Market Mode:</b> <code>{market_filter}</code> · <b>TF:</b> <code>{tf}</code> · <b>Pace:</b> <code>{pace}</code>\n{e:shield} <b>Risk Rule:</b> <code>{mtg}</code>\n{e:clock} <b>Started At:</b> <code>{started_at}</code>\n\n<blockquote>{e:live} <b>60-Strategy Quantum Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>\n{developer}',
+    defaultBn: '<b>{e:brand} {brand} · SESSION STARTED</b>\n\n{e:call} <b>Status:</b> <code>LIVE 24/7 AUTO SIGNALS ON</code>\n{e:volatility} <b>Market Mode:</b> <code>{market_filter}</code> · <b>TF:</b> <code>{tf}</code> · <b>Pace:</b> <code>{pace}</code>\n{e:shield} <b>Risk Rule:</b> <code>{mtg}</code>\n{e:clock} <b>Started At:</b> <code>{started_at}</code>\n\n<blockquote>{e:live} <b>60-Strategy Quantum Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>\n{developer}',
+  },
+  {
+    key: 'channel_session_close',
+    category: 'SIGNALS',
+    label: 'Channel Session Closed Recap',
+    description: 'Posted to a channel when Owner presses Close Session.',
+    placeholders: ['{e:brand}', '{e:put}', '{e:results}', '{e:crown}', '{e:shield}', '{brand}', '{closed_at}', '{total}', '{total_wins}', '{direct_wins}', '{mtg_wins}', '{losses}', '{draws}', '{win_rate}', '{developer}'],
+    defaultEn: '<b>{e:brand} {brand} · SESSION CLOSED</b>\n\n{e:put} <b>Status:</b> <code>SESSION COMPLETED (AUTO OFF)</code> · 🕒 <b>Closed:</b> <code>{closed_at}</code>\n{e:results} <b>Total Signals:</b> <code>{total}</code>\n✅ <b>Total Wins:</b> <code>{total_wins}</code> (<code>{direct_wins}</code> Direct + <code>{mtg_wins}</code> MTG)\n❌ <b>Losses:</b> <code>{losses}</code> · ➖ <b>Draws:</b> <code>{draws}</code>\n{e:crown} <b>Session Win Rate:</b> <code>{win_rate}</code>\n\n<blockquote>{e:shield} <b>Stay Disciplined!</b> Book your profits &amp; wait for the next live session announcement.</blockquote>\n{developer}',
+    defaultBn: '<b>{e:brand} {brand} · SESSION CLOSED</b>\n\n{e:put} <b>Status:</b> <code>SESSION COMPLETED (AUTO OFF)</code> · 🕒 <b>Closed:</b> <code>{closed_at}</code>\n{e:results} <b>Total Signals:</b> <code>{total}</code>\n✅ <b>Total Wins:</b> <code>{total_wins}</code> (<code>{direct_wins}</code> Direct + <code>{mtg_wins}</code> MTG)\n❌ <b>Losses:</b> <code>{losses}</code> · ➖ <b>Draws:</b> <code>{draws}</code>\n{e:crown} <b>Session Win Rate:</b> <code>{win_rate}</code>\n\n<blockquote>{e:shield} <b>Stay Disciplined!</b> Book your profits &amp; wait for the next live session announcement.</blockquote>\n{developer}',
+  },
+  {
+    key: 'no_signal_auto',
+    category: 'SIGNALS',
+    label: 'No Valid Signal (Auto / Future Scan)',
+    description: 'Sent when no pair meets strict quality & OTC filters.',
+    placeholders: ['{e:warning}', '{e:checker}', '{count}', '{market_filter}', '{tf}', '{top_diagnostics}'],
+    defaultEn: '<blockquote><b>{e:warning} NO VALID SIGNAL</b>\n{e:checker} <b>Scanned:</b> <code>{count}</code> markets (<code>{market_filter}</code> · <code>{tf}</code>)</blockquote>\n\n<i>No market satisfied all quality gates — signal safely withheld.</i>\n\n{top_diagnostics}',
+    defaultBn: '<blockquote><b>{e:warning} NO VALID SIGNAL</b>\n{e:checker} <b>স্ক্যান করা হয়েছে:</b> <code>{count}</code> টি মার্কেট (<code>{market_filter}</code> · <code>{tf}</code>)</blockquote>\n\n<i>কোনো মার্কেট কোয়ালিটি থ্রেশহোল্ড পূরণ করেনি — নিরাপত্তার জন্য সিগন্যাল ফোর্স করা হয়নি।</i>\n\n{top_diagnostics}',
+  },
+  {
+    key: 'no_signal_manual',
+    category: 'SIGNALS',
+    label: 'No Valid Signal (Manual Pair)',
+    description: 'Sent when a manually selected pair does not pass quality rules.',
+    placeholders: ['{e:warning}', '{e:volatility}', '{asset}', '{score}', '{min_score}', '{payout}', '{reasons}'],
+    defaultEn: '<blockquote><b>{e:warning} NO VALID SIGNAL — {asset}</b>\n{e:volatility} <b>Score:</b> <code>{score}/100</code> (Min <code>{min_score}</code>) · <b>Payout:</b> <code>{payout}%</code></blockquote>\n\n<i>Reason: {reasons}</i>',
+    defaultBn: '<blockquote><b>{e:warning} NO VALID SIGNAL — {asset}</b>\n{e:volatility} <b>স্কোর:</b> <code>{score}/100</code> (সর্বনিম্ন <code>{min_score}</code>) · <b>পেআউট:</b> <code>{payout}%</code></blockquote>\n\n<i>কারণ: {reasons}</i>',
+  },
+  // RESULTS
+  {
+    key: 'win_banner',
+    category: 'RESULTS',
+    label: 'WIN Celebration Banner',
+    description: 'Headline shown inside direct WIN result cards.',
+    placeholders: ['{e:money}', '{e:win}'],
+    defaultEn: '{e:money} {e:win} <b>WIN · CASH IN!</b> {e:win} {e:money}',
+    defaultBn: '{e:money} {e:win} <b>WIN · CASH IN!</b> {e:win} {e:money}',
+  },
+  {
+    key: 'mtg_banner',
+    category: 'RESULTS',
+    label: 'MTG 1 WIN Banner',
+    description: 'Headline shown inside 1-step MTG recovery WIN cards.',
+    placeholders: ['{e:money}', '{e:mtg}', '{e:win}'],
+    defaultEn: '{e:money} {e:mtg} <b>MTG 1 WIN · CASH IN!</b> {e:win} {e:money}',
+    defaultBn: '{e:money} {e:mtg} <b>MTG 1 WIN · CASH IN!</b> {e:win} {e:money}',
+  },
+  {
+    key: 'loss_banner',
+    category: 'RESULTS',
+    label: 'LOSS Result Banner',
+    description: 'Headline shown inside LOSS result cards.',
+    placeholders: ['{e:loss}'],
+    defaultEn: '{e:loss} <b>LOSS</b> {e:loss}',
+    defaultBn: '{e:loss} <b>LOSS</b> {e:loss}',
+  },
+  {
+    key: 'draw_banner',
+    category: 'RESULTS',
+    label: 'DRAW Result Banner',
+    description: 'Headline shown inside DRAW result cards.',
+    placeholders: ['{e:draw}'],
+    defaultEn: '{e:draw} <b>DRAW</b> {e:draw}',
+    defaultBn: '{e:draw} <b>DRAW</b> {e:draw}',
+  },
+  {
+    key: 'trade_result_card',
+    category: 'RESULTS',
+    label: 'Full Trade Result Card (DM & Channel)',
+    description: 'Caption posted with auto-verified WIN / MTG 1 WIN / LOSS / DRAW result PNG.',
+    placeholders: ['{e:volatility}', '{e:pair}', '{e:clock}', '{e:brand}', '{outcome_banner}', '{asset}', '{signal}', '{entry_time}', '{entry_price}', '{exit_price}', '{brand}', '{developer}'],
+    defaultEn: '<b>🚩 TRADE RESULT</b>\n\n{e:volatility} <b>Asset:</b> <code>{asset}</code>\n{e:pair} <b>Signal:</b> <b>{signal}</b>\n{e:clock} <b>Entry Time:</b> <code>{entry_time}</code>\n\n<blockquote>{outcome_banner}\n📉 <b>Entry:</b> <code>{entry_price}</code>\n📈 <b>Exit:</b> <code>{exit_price}</code></blockquote>\n\n{developer}',
+    defaultBn: '<b>🚩 TRADE RESULT</b>\n\n{e:volatility} <b>Asset:</b> <code>{asset}</code>\n{e:pair} <b>Signal:</b> <b>{signal}</b>\n{e:clock} <b>Entry Time:</b> <code>{entry_time}</code>\n\n<blockquote>{outcome_banner}\n📉 <b>Entry:</b> <code>{entry_price}</code>\n📈 <b>Exit:</b> <code>{exit_price}</code></blockquote>\n\n{developer}',
+  },
+  // TOOLS
+  {
+    key: 'news_header',
+    category: 'TOOLS',
+    label: 'Live News Direction Header',
+    description: 'Header card displayed at top of News Direction report.',
+    placeholders: ['{e:news}'],
+    defaultEn: '<blockquote><b>{e:news} LIVE NEWS DIRECTION &amp; MACRO OUTLOOK</b>\n<i>Real-time Actual vs Forecast economic prints · Currency strength &amp; pair direction</i></blockquote>',
+    defaultBn: '<blockquote><b>{e:news} LIVE NEWS DIRECTION &amp; MACRO OUTLOOK</b>\n<i>ফরেক্স ইকোনমিক ডেটা (Actual vs Forecast) বিশ্লেষণ করে পেয়ারের দিকনির্দেশনা ও হাই-ইমপ্যাক্ট ব্ল্যাকআউট সতর্কতা</i></blockquote>',
+  },
+  {
+    key: 'ai_scan_prompt_pro',
+    category: 'TOOLS',
+    label: 'AI Chart Scan Prompt (Pro Users)',
+    description: 'Instructions shown when user clicks AI Chart Scan.',
+    placeholders: ['{e:aiscan}'],
+    defaultEn: '<blockquote><b>{e:aiscan} GEMINI AI CHART SCAN</b>\nSend any trading chart screenshot <b>as a photo right here in chat</b> and Gemini Vision AI will scan candlestick patterns, S/R levels, and CALL/PUT direction instantly!</blockquote>',
+    defaultBn: '<blockquote><b>{e:aiscan} GEMINI AI CHART SCAN</b>\nআপনার যেকোনো ট্রেডিং চার্টের স্ক্রিনশট <b>সরাসরি এই চ্যাটে ছবি হিসেবে পাঠান</b> — আমাদের Gemini Vision AI + 60-Strategy ইঞ্জিন সাথে সাথে ডিরেকশন (CALL / PUT), ট্রেন্ড, প্যাটার্ন এবং S/R লেভেল বলে দেবে!</blockquote>',
+  },
+  {
+    key: 'ai_scan_prompt_free',
+    category: 'TOOLS',
+    label: 'AI Chart Scan Prompt (Free Users)',
+    description: 'Upgrade message shown when Free user taps AI Chart Scan.',
+    placeholders: ['{e:aiscan}'],
+    defaultEn: '<blockquote><b>{e:aiscan} GEMINI AI CHART SCAN</b>\nThis is a <b>Pro feature</b>. Activate Weekly ($7) or Monthly ($15) to scan chart screenshots directly in chat.</blockquote>',
+    defaultBn: '<blockquote><b>{e:aiscan} GEMINI AI CHART SCAN</b>\nএটি একটি <b>Pro ফিচার</b>। Weekly ($7) বা Monthly ($15) প্ল্যান অ্যাক্টিভ করলে চ্যাটে ছবি পাঠিয়ে সরাসরি Gemini AI Chart Scan ব্যবহার করতে পারবেন।</blockquote>',
+  },
+  {
+    key: 'ai_scan_result',
+    category: 'TOOLS',
+    label: 'AI Chart Scan Photo Analysis Result',
+    description: 'Reply posted when user sends a chart photo to the bot.',
+    placeholders: ['{e:aiscan}', '{e:live}', '{e:volatility}', '{e:pair}', '{e:results}', '{e:clock}', '{e:analysis}', '{engine}', '{pair}', '{tf}', '{direction}', '{confidence}', '{trend}', '{pattern}', '{sr}', '{entry}', '{summary}', '{highlights}', '{notice}', '{developer}'],
+    defaultEn: '<b>{e:aiscan} AI CHART SCAN RESULT</b>\n{e:live} <b>Engine:</b> <code>{engine}</code>\n\n{e:volatility} <b>Pair &amp; TF:</b> <code>{pair} · {tf}</code>\n{e:pair} <b>Direction:</b> <b>{direction}</b> (<code>{confidence}%</code>)\n{e:results} <b>Trend:</b> <code>{trend}</code>\n🕯 <b>Pattern:</b> <code>{pattern}</code>\n📍 <b>S/R:</b> <code>{sr}</code>\n{e:clock} <b>Entry:</b> <code>{entry}</code>\n\n<blockquote>{e:analysis} {summary}{highlights}</blockquote>{notice}\n\n{developer}',
+    defaultBn: '<b>{e:aiscan} AI CHART SCAN RESULT</b>\n{e:live} <b>Engine:</b> <code>{engine}</code>\n\n{e:volatility} <b>Pair &amp; TF:</b> <code>{pair} · {tf}</code>\n{e:pair} <b>Direction:</b> <b>{direction}</b> (<code>{confidence}%</code>)\n{e:results} <b>Trend:</b> <code>{trend}</code>\n🕯 <b>Pattern:</b> <code>{pattern}</code>\n📍 <b>S/R:</b> <code>{sr}</code>\n{e:clock} <b>Entry:</b> <code>{entry}</code>\n\n<blockquote>{e:analysis} {summary}{highlights}</blockquote>{notice}\n\n{developer}',
+  },
+  // PLANS
+  {
+    key: 'quota_limit_live',
+    category: 'PLANS',
+    label: 'Free Daily Live Limit Reached Header',
+    description: 'Header when free user exhausts daily live signals.',
+    placeholders: ['{e:warning}', '{limit}'],
+    defaultEn: '{e:warning} <b>Daily Free Live Limit ({limit}/{limit}) Reached</b>',
+    defaultBn: '{e:warning} <b>আজকের ফ্রি Live Signal লিমিট ({limit}/{limit}) শেষ!</b>',
+  },
+  {
+    key: 'quota_limit_future',
+    category: 'PLANS',
+    label: 'Free Daily Future Limit Reached Header',
+    description: 'Header when free user exhausts daily future signals.',
+    placeholders: ['{e:warning}', '{limit}'],
+    defaultEn: '{e:warning} <b>Daily Free Future Limit ({limit}/{limit}) Reached</b>',
+    defaultBn: '{e:warning} <b>আজকের ফ্রি Future Signal লিমিট ({limit}/{limit}) শেষ!</b>',
+  },
+  {
+    key: 'plans_body',
+    category: 'PLANS',
+    label: 'Pro Membership Plans Body',
+    description: 'Pricing & activation instructions below user status block.',
+    placeholders: ['{e:crown}', '{e:quota}', '{live_limit}', '{future_limit}', '{weekly_price}', '{monthly_price}', '{developer}'],
+    defaultEn: '{e:quota} <b>Free Plan:</b> <code>{live_limit}</code> Live &amp; <code>{future_limit}</code> Future Signals/day\n{e:crown} <b>Paid Unlimited Plans:</b>\n• <b>WEEKLY PRO:</b> <code>${weekly_price}</code> (7 days — Unlimited)\n• <b>MONTHLY PRO:</b> <code>${monthly_price}</code> (30 days — Unlimited)\n\n<i>Tap below to request instant activation or contact:</i> {developer}',
+    defaultBn: '{e:quota} <b>ফ্রি প্ল্যান:</b> প্রতিদিন <code>{live_limit}</code>টি Live ও <code>{future_limit}</code>টি Future Signal\n{e:crown} <b>পেইড আনলিমিটেড প্ল্যান:</b>\n• <b>WEEKLY PRO:</b> <code>${weekly_price}</code> (৭ দিন — আনলিমিটেড)\n• <b>MONTHLY PRO:</b> <code>${monthly_price}</code> (৩০ দিন — আনলিমিটেড)\n\n<i>অ্যাক্টিভেশনের জন্য নিচের বাটনে চাপ দিন অথবা যোগাযোগ করুন:</i> {developer}',
+  },
+  {
+    key: 'plan_request_confirm',
+    category: 'PLANS',
+    label: 'Plan Request Submitted Reply',
+    description: 'Confirmation when user requests Weekly or Monthly Pro activation.',
+    placeholders: ['{e:crown}', '{plan}', '{payment_id}', '{tg_id}', '{developer}'],
+    defaultEn: '<blockquote>{e:crown} <b>{plan} activation request (#{payment_id}) submitted!</b>\n📌 Status: <code>PENDING_VERIFICATION</code>\n🆔 Your TG ID: <code>{tg_id}</code></blockquote>\n\nContact to activate your Unlimited Pro plan:\n{developer}',
+    defaultBn: '<blockquote>{e:crown} <b>{plan} প্ল্যান রিকোয়েস্ট (#{payment_id}) জমা হয়েছে!</b>\n📌 স্ট্যাটাস: <code>PENDING_VERIFICATION</code>\n🆔 আপনার TG ID: <code>{tg_id}</code></blockquote>\n\nঅ্যাক্টিভেশনের জন্য যোগাযোগ করুন:\n{developer}',
+  },
+];
+
+export interface BotMessageTemplateRow {
+  key: string;
+  text_en: string;
+  text_bn: string;
+  updated_at: number;
+}
+
+export function getBotMessageTemplates(): Record<string, BotMessageTemplateRow> {
+  const rows = db.prepare('SELECT key, text_en, text_bn, updated_at FROM bot_message_templates').all();
+  const map: Record<string, BotMessageTemplateRow> = {};
+  for (const r of rows) {
+    const plain = toPlain<BotMessageTemplateRow>(r);
+    map[plain.key] = plain;
+  }
+  return map;
+}
+
+export function getBotMessageTemplateCatalog(): BotMessageTemplateCatalogItem[] {
+  const saved = getBotMessageTemplates();
+  return BOT_MESSAGE_TEMPLATES.map((meta) => {
+    const row = saved[meta.key];
+    return {
+      ...meta,
+      text_en: row?.text_en ?? meta.defaultEn,
+      text_bn: row?.text_bn ?? meta.defaultBn,
+      isCustomized: Boolean(row && (row.text_en !== meta.defaultEn || row.text_bn !== meta.defaultBn)),
+      updated_at: row?.updated_at ?? null,
+    };
+  });
+}
+
+export function setBotMessageTemplate(key: string, textEn: string, textBn: string): BotMessageTemplateCatalogItem {
+  const meta = BOT_MESSAGE_TEMPLATES.find((m) => m.key === key);
+  if (!meta) {
+    throw new Error(`Unknown message template key: ${key}`);
+  }
+  const cleanEn = (textEn ?? '').trim() || meta.defaultEn;
+  const cleanBn = (textBn ?? '').trim() || meta.defaultBn;
+  if (cleanEn === meta.defaultEn && cleanBn === meta.defaultBn) {
+    db.prepare('DELETE FROM bot_message_templates WHERE key = ?').run(key);
+  } else {
+    db.prepare(`
+      INSERT INTO bot_message_templates (key, text_en, text_bn, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        text_en = excluded.text_en,
+        text_bn = excluded.text_bn,
+        updated_at = excluded.updated_at
+    `).run(key, cleanEn, cleanBn, Date.now());
+  }
+  return getBotMessageTemplateCatalog().find((m) => m.key === key)!;
+}
+
+export function resetBotMessageTemplate(key: string): void {
+  db.prepare('DELETE FROM bot_message_templates WHERE key = ?').run(key);
+}
+
+export function resetAllBotMessageTemplates(): void {
+  db.prepare('DELETE FROM bot_message_templates').run();
 }
 
 export function getBotSetting(key: string): string | null {

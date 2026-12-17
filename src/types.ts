@@ -415,3 +415,28 @@ export interface SignalChannelItem {
   created_at: number;
   updated_at: number;
 }
+
+export interface BotEmojiSlotMeta {
+  slot: string;
+  label: string;
+  usedIn?: string;
+  defaultFallback: string;
+  matchFallbacks?: string[];
+}
+
+export type BotMessageCategory = 'BRAND' | 'BUTTONS' | 'SIGNALS' | 'RESULTS' | 'TOOLS' | 'PLANS';
+
+export interface BotMessageTemplateItem {
+  key: string;
+  category: BotMessageCategory;
+  label: string;
+  description: string;
+  placeholders: string[];
+  defaultEn: string;
+  defaultBn: string;
+  text_en: string;
+  text_bn: string;
+  isCustomized: boolean;
+  updated_at: number | null;
+}
+

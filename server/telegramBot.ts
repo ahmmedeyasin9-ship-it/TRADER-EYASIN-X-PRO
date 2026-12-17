@@ -9,6 +9,7 @@ import {
   adminSuspendMembership,
   BD_UTC_OFFSET_MS,
   BOT_EMOJI_SLOTS,
+  BOT_MESSAGE_TEMPLATES,
   createPaymentRequest,
   deleteBotCustomEmoji,
   deleteSignalChannel,
@@ -16,12 +17,14 @@ import {
   FREE_DAILY_LIMITS,
   getBdStartOfDayMs,
   getBotCustomEmojis,
+  getBotMessageTemplates,
   getBotSetting,
   getChannelSessionStats,
   getPlatformSummary,
   getRecentUnsuccessfulSymbols,
   getScannerConfig,
   getSignalById,
+  MEMBERSHIP_PLANS,
   getSignalChannel,
   getUnnotifiedSettledTelegramSignals,
   getUserByTelegramId,
@@ -361,17 +364,25 @@ function getEmojiMap(): Record<string, BotCustomEmojiRow> {
   return getBotCustomEmojis();
 }
 
-// Render <tg-emoji emoji-id="...">fallback</tg-emoji> when slot has a Telegram Premium custom emoji
+function getSlotDefaultFallback(slot: string, explicitFallback?: string): string {
+  if (explicitFallback) return explicitFallback;
+  const meta = BOT_EMOJI_SLOTS.find((s) => s.slot === slot);
+  return meta?.defaultFallback || '✨';
+}
+
+// Render <tg-emoji emoji-id="...">fallback</tg-emoji> when slot has a Telegram Premium custom emoji,
+// or render the manually configured fallback emoji when no custom_emoji_id is attached.
 function ce(slot: string, defaultFallback: string, emojiMap?: Record<string, BotCustomEmojiRow>): string {
   const map = emojiMap ?? getEmojiMap();
   const entry = map[slot];
+  const resolvedFallback = (entry?.fallback || '').trim() || defaultFallback;
   if (entry && /^\d{10,25}$/.test(entry.emoji_id)) {
-    return `<tg-emoji emoji-id="${entry.emoji_id}">${escapeHtml(entry.fallback || defaultFallback)}</tg-emoji>`;
+    return `<tg-emoji emoji-id="${entry.emoji_id}">${escapeHtml(resolvedFallback)}</tg-emoji>`;
   }
-  return defaultFallback;
+  return escapeHtml(resolvedFallback);
 }
 
-// Build an inline button with icon_custom_emoji_id when configured + fallback emoji prefix when not
+// Build an inline button with icon_custom_emoji_id when configured + manual/default fallback emoji prefix when not
 function makeBtn(
   slot: string,
   cleanLabel: string,
@@ -382,6 +393,7 @@ function makeBtn(
 ): TgInlineBtn {
   const map = emojiMap ?? getEmojiMap();
   const entry = map[slot];
+  const resolvedFallback = (entry?.fallback || '').trim() || fallbackEmoji;
   if (entry && /^\d{10,25}$/.test(entry.emoji_id)) {
     return {
       text: cleanLabel,
@@ -391,10 +403,64 @@ function makeBtn(
     };
   }
   return {
-    text: fallbackEmoji ? `${fallbackEmoji} ${cleanLabel}` : cleanLabel,
+    text: resolvedFallback ? `${resolvedFallback} ${cleanLabel}` : cleanLabel,
     callback_data: callbackData,
     ...(style ? { style } : {}),
   };
+}
+
+function getRawTemplateText(key: string, lang: 'en' | 'bn'): string {
+  const saved = getBotMessageTemplates()[key];
+  const meta = BOT_MESSAGE_TEMPLATES.find((m) => m.key === key);
+  const raw = lang === 'bn' ? saved?.text_bn || meta?.defaultBn || '' : saved?.text_en || meta?.defaultEn || '';
+  return raw;
+}
+
+function sanitizeBareAmpersands(text: string): string {
+  return text.replace(/&(?!(?:amp|lt|gt|quot|#\d+|#x[0-9a-f]+);)/gi, '&amp;');
+}
+
+function renderBotTemplate(
+  key: string,
+  lang: 'en' | 'bn',
+  vars: Record<string, string | number> = {},
+  emojiMap?: Record<string, BotCustomEmojiRow>,
+  depth = 0,
+): string {
+  const map = emojiMap ?? getEmojiMap();
+  let out = getRawTemplateText(key, lang);
+  if (!out) return '';
+
+  // Resolve nested {brand} and {developer} automatically unless overridden in vars
+  const mergedVars: Record<string, string | number> = { ...vars };
+  if (depth < 2) {
+    if (mergedVars.brand === undefined && key !== 'brand_name') {
+      mergedVars.brand = escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || 'TRADER EYASIN X PRO');
+    }
+    if (mergedVars.developer === undefined && key !== 'developer_line') {
+      mergedVars.developer = renderBotTemplate('developer_line', lang, { brand: mergedVars.brand || 'TRADER EYASIN X PRO' }, map, depth + 1);
+    }
+  }
+
+  // Replace {e:slot} emoji tokens dynamically
+  out = out.replace(/\{e:([a-z0-9_]+)\}/gi, (_m, slotName: string) => {
+    const slotKey = slotName.toLowerCase();
+    return ce(slotKey, getSlotDefaultFallback(slotKey), map);
+  });
+
+  // Replace {varName} variables
+  out = out.replace(/\{([a-z0-9_]+)\}/gi, (match, varName: string) => {
+    if (Object.prototype.hasOwnProperty.call(mergedVars, varName)) {
+      return String(mergedVars[varName]);
+    }
+    return match;
+  });
+
+  return sanitizeBareAmpersands(out);
+}
+
+function renderBotButtonLabel(key: string, lang: 'en' | 'bn', vars: Record<string, string | number> = {}, emojiMap?: Record<string, BotCustomEmojiRow>): string {
+  return stripHtmlToPlain(renderBotTemplate(key, lang, vars, emojiMap)).trim() || key;
 }
 
 function getBotToken(): string | null {
@@ -723,21 +789,25 @@ async function sendTelegramPhotoPng(
   return attemptSend(false, false, stripHtmlToPlain(htmlCaption), stripButtonStylesAndIcons(replyMarkup));
 }
 
-// Bottom persistent bar: ONLY Start Bot (Sky Blue) & Get Unlimited (Green), supporting custom Premium Emoji icons
-function getBottomReplyKeyboard() {
+// Bottom persistent bar: ONLY Start Bot (Sky Blue) & Get Unlimited (Green), supporting custom Premium Emoji icons & edited labels
+function getBottomReplyKeyboard(lang: 'en' | 'bn' = 'en') {
   const emojiMap = getEmojiMap();
   const startCustom = emojiMap.brand?.emoji_id;
   const vipCustom = emojiMap.crown?.emoji_id;
+  const startFallback = (emojiMap.brand?.fallback || '').trim() || '⚡';
+  const vipFallback = (emojiMap.crown?.fallback || '').trim() || '👑';
+  const startLabel = renderBotButtonLabel('btn_start_bot', lang, {}, emojiMap) || 'Start Bot';
+  const vipLabel = renderBotButtonLabel('btn_get_unlimited', lang, {}, emojiMap) || 'Get Unlimited';
 
   const startBtn: TgReplyBtn =
     startCustom && /^\d{10,25}$/.test(startCustom)
-      ? { text: 'Start Bot', style: 'primary', icon_custom_emoji_id: startCustom }
-      : { text: '⚡ Start Bot', style: 'primary' };
+      ? { text: startLabel, style: 'primary', icon_custom_emoji_id: startCustom }
+      : { text: `${startFallback} ${startLabel}`, style: 'primary' };
 
   const vipBtn: TgReplyBtn =
     vipCustom && /^\d{10,25}$/.test(vipCustom)
-      ? { text: 'Get Unlimited', style: 'success', icon_custom_emoji_id: vipCustom }
-      : { text: '👑 Get Unlimited', style: 'success' };
+      ? { text: vipLabel, style: 'success', icon_custom_emoji_id: vipCustom }
+      : { text: `${vipFallback} ${vipLabel}`, style: 'success' };
 
   return {
     keyboard: [[startBtn, vipBtn]],
@@ -757,7 +827,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
   if (miniAppUrl) {
     rows.push([
       {
-        text: '🚀 Open Mini App',
+        text: renderBotButtonLabel('btn_open_miniapp', lang, {}, map) || '🚀 Open Mini App',
         web_app: { url: miniAppUrl },
         style: 'danger',
       },
@@ -767,7 +837,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
   const futureRow: TgInlineBtn[] = [
     makeBtn(
       'future',
-      isBn ? 'Future Signal · HTF AI' : 'Future Signal · HTF AI',
+      renderBotButtonLabel('btn_future_signal', lang, {}, map),
       '🔮',
       'TOOL:FUTURE',
       'success',
@@ -784,33 +854,33 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
 
   rows.push(
     [
-      makeBtn('live', 'Live Signal', '⚡', 'TOOL:LIVE', 'primary', map),
-      makeBtn('auto', 'Auto Signal', '🤖', 'TOOL:AUTO', 'success', map),
+      makeBtn('live', renderBotButtonLabel('btn_live_signal', lang, {}, map), '⚡', 'TOOL:LIVE', 'primary', map),
+      makeBtn('auto', renderBotButtonLabel('btn_auto_signal', lang, {}, map), '🤖', 'TOOL:AUTO', 'success', map),
     ],
     futureRow,
     [
-      makeBtn('checker', 'Checker', '🔍', 'TOOL:CHECKER', 'primary', map),
-      makeBtn('perf', 'Bot Performance', '🏆', 'TOOL:PERF', 'primary', map),
+      makeBtn('checker', renderBotButtonLabel('btn_checker', lang, {}, map), '🔍', 'TOOL:CHECKER', 'primary', map),
+      makeBtn('perf', renderBotButtonLabel('btn_perf', lang, {}, map), '🏆', 'TOOL:PERF', 'primary', map),
     ],
     [
-      makeBtn('volatility', 'Volatility', '📊', 'TOOL:VOLATILITY', 'primary', map),
-      makeBtn('pulse', 'Market Pulse', '📡', 'TOOL:PULSE', 'primary', map),
+      makeBtn('volatility', renderBotButtonLabel('btn_volatility', lang, {}, map), '📊', 'TOOL:VOLATILITY', 'primary', map),
+      makeBtn('pulse', renderBotButtonLabel('btn_pulse', lang, {}, map), '📡', 'TOOL:PULSE', 'primary', map),
     ],
     [
-      makeBtn('results', 'My Results & Win/Loss', '📈', 'TOOL:RESULTS', 'success', map),
+      makeBtn('results', renderBotButtonLabel('btn_results', lang, {}, map), '📈', 'TOOL:RESULTS', 'success', map),
     ],
     [
-      makeBtn('pair', 'Pair Insight', '🎯', 'TOOL:PAIR', 'primary', map),
-      makeBtn('payout', 'Live Payouts', '💰', 'TOOL:PAYOUTS', 'primary', map),
+      makeBtn('pair', renderBotButtonLabel('btn_pair', lang, {}, map), '🎯', 'TOOL:PAIR', 'primary', map),
+      makeBtn('payout', renderBotButtonLabel('btn_payouts', lang, {}, map), '💰', 'TOOL:PAYOUTS', 'primary', map),
     ],
     [
-      makeBtn('volatility', 'News Direction', '📰', 'TOOL:NEWS', 'primary', map),
-      makeBtn('future', 'AI Chart Scan', '🤖', 'TOOL:AISCAN', 'primary', map),
+      makeBtn('news', renderBotButtonLabel('btn_news', lang, {}, map), '📰', 'TOOL:NEWS', 'primary', map),
+      makeBtn('aiscan', renderBotButtonLabel('btn_aiscan', lang, {}, map), '📸', 'TOOL:AISCAN', 'primary', map),
     ],
     [
       makeBtn(
         'crown',
-        isBn ? 'আনলিমিটেড প্রো প্ল্যান নিন' : 'Upgrade Unlimited Pro',
+        renderBotButtonLabel('btn_plans', lang, {}, map),
         '👑',
         'TOOL:PLANS',
         'success',
@@ -840,7 +910,7 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
   if (isOwner) {
     rows.push([
       makeBtn(
-        'auto',
+        'channel',
         isBn ? 'চ্যানেল অটো সেন্ড' : 'Channel Auto Send',
         '📢',
         'ADMIN:CHANNELS',
@@ -983,11 +1053,8 @@ async function sendToolsMenu(
   const isOwner = user ? isBotOwner(user.telegram_id) : false;
 
   if (withBottomBar) {
-    const startText =
-      lang === 'bn'
-        ? `<b>${brandIcon} TRADER EYASIN X PRO</b>\n<i>✨ সিস্টেম কানেক্টেড — নিচের কন্ট্রোল প্যানেল থেকে শুরু করুন।</i>`
-        : `<b>${brandIcon} TRADER EYASIN X PRO</b>\n<i>✨ Quantum Engine Connected — Select a tool below.</i>`;
-    const bottomKb = getBottomReplyKeyboard();
+    const startText = renderBotTemplate('welcome_banner', lang, {}, map);
+    const bottomKb = getBottomReplyKeyboard(lang);
     const barRes = await callTelegramApiRaw('sendMessage', {
       chat_id: chatId,
       text: startText,
@@ -1012,26 +1079,27 @@ async function sendToolsMenu(
     }
   }
 
-  let cardHtml = `<blockquote><b>${brandIcon} TRADER EYASIN X PRO</b></blockquote>`;
+  let cardHtml = `<blockquote><b>${brandIcon} ${escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || 'TRADER EYASIN X PRO')}</b></blockquote>`;
   if (user) {
     const q = getUserDailyQuota(user);
     const today = getUserTodayOutcomeSummary(user.telegram_id);
     const tfLabel = formatTimeframeLabel(user.preferred_tf || 60).toUpperCase();
     const filterLabel = user.preferred_market_filter || 'ALL';
     const mtgLabel = getMtgLabel(user);
+    const quotaIcon = ce('quota', '🆓', map);
     const planLine = q.isPaid
       ? `${crownIcon} <b>Plan:</b> <code>${escapeHtml(user.membership_plan)} PRO</code> · ✨ <code>UNLIMITED</code>`
-      : `🎫 <b>Plan:</b> <code>FREE</code> · ${liveIcon} Live <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} Future <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
-    cardHtml = [
-      `<blockquote><b>${brandIcon} TRADER EYASIN X PRO</b>`,
-      planLine,
-      `${settingsIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(filterLabel)}</code> · <code>${escapeHtml(mtgLabel)}</code>`,
-      `${resultsIcon} <b>Today:</b> <code>${today.wins}W - ${today.losses}L</code>`,
-      `💎 <b>Developer:</b> 👨‍💻 @tradereyasin7</blockquote>`,
-    ].join('\n');
+      : `${quotaIcon} <b>Plan:</b> <code>FREE</code> · ${liveIcon} Live <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} Future <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
+    const setupLine = `${settingsIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(filterLabel)}</code> · <code>${escapeHtml(mtgLabel)}</code>`;
+    const todayLine = `${resultsIcon} <b>Today:</b> <code>${today.wins}W - ${today.losses}L</code>`;
+    cardHtml = renderBotTemplate('main_menu_card', lang, {
+      plan_line: planLine,
+      setup_line: setupLine,
+      today_line: todayLine,
+    }, map);
   }
 
-  const promptLine = lang === 'bn' ? '👇 <b>একটি টুল নির্বাচন করুন:</b>' : '👇 <b>Choose a tool below:</b>';
+  const promptLine = renderBotTemplate('main_menu_prompt', lang, {}, map);
   await sendOrEditMessage(chatId, `${cardHtml}\n\n${promptLine}`, getToolsInlineKeyboard(lang, isOwner), editMessageId);
 }
 
@@ -1046,7 +1114,6 @@ async function sendMembershipGateMessage(
   const q = getUserDailyQuota(user);
   const map = getEmojiMap();
   const crownIcon = ce('crown', '👑', map);
-  const brandIcon = ce('brand', '💎', map);
 
   const header =
     reason === 'SUSPENDED'
@@ -1054,57 +1121,45 @@ async function sendMembershipGateMessage(
         ? '🚫 <b>আপনার অ্যাকাউন্ট সাসপেন্ড করা হয়েছে</b>'
         : '🚫 <b>Account Suspended</b>'
       : reason === 'LIVE_LIMIT'
-        ? isBn
-          ? `⏳ <b>আজকের ফ্রি Live Signal লিমিট (${FREE_DAILY_LIMITS.LIVE}/${FREE_DAILY_LIMITS.LIVE}) শেষ!</b>`
-          : `⏳ <b>Daily Free Live Limit (${FREE_DAILY_LIMITS.LIVE}/${FREE_DAILY_LIMITS.LIVE}) Reached</b>`
+        ? renderBotTemplate('quota_limit_live', lang, { limit: FREE_DAILY_LIMITS.LIVE }, map)
         : reason === 'FUTURE_LIMIT'
-          ? isBn
-            ? `⏳ <b>আজকের ফ্রি Future Signal লিমিট (${FREE_DAILY_LIMITS.FUTURE}/${FREE_DAILY_LIMITS.FUTURE}) শেষ!</b>`
-            : `⏳ <b>Daily Free Future Limit (${FREE_DAILY_LIMITS.FUTURE}/${FREE_DAILY_LIMITS.FUTURE}) Reached</b>`
+          ? renderBotTemplate('quota_limit_future', lang, { limit: FREE_DAILY_LIMITS.FUTURE }, map)
           : isBn
             ? `${crownIcon} <b>আনলিমিটেড প্রো মেম্বারশিপ প্ল্যান</b>`
             : `${crownIcon} <b>Unlimited Pro Membership Plans</b>`;
 
   const planCode = user.membership_plan === 'NONE' ? 'FREE' : user.membership_plan;
-  const text = isBn
-    ? [
-        `<blockquote>${header}`,
-        `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
-        `🛡 <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
-        `📊 <b>আজকের ফ্রি কোটা:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
-        '',
-        `🎫 <b>ফ্রি প্ল্যান:</b> প্রতিদিন <code>${FREE_DAILY_LIMITS.LIVE}</code>টি Live ও <code>${FREE_DAILY_LIMITS.FUTURE}</code>টি Future Signal`,
-        `${crownIcon} <b>পেইড আনলিমিটেড প্ল্যান:</b>`,
-        '• <b>WEEKLY PRO:</b> <code>$7</code> (৭ দিন — আনলিমিটেড)',
-        '• <b>MONTHLY PRO:</b> <code>$15</code> (৩০ দিন — আনলিমিটেড)',
-        '',
-        '<i>অ্যাক্টিভেশনের জন্য নিচের বাটনে চাপ দিন অথবা যোগাযোগ করুন:</i> 👨‍💻 @tradereyasin7',
-      ].join('\n')
-    : [
-        `<blockquote>${header}`,
-        `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
-        `🛡️ <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
-        `📊 <b>Today Quota:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
-        '',
-        `🎫 <b>Free Plan:</b> <code>${FREE_DAILY_LIMITS.LIVE}</code> Live &amp; <code>${FREE_DAILY_LIMITS.FUTURE}</code> Future Signals/day`,
-        `${crownIcon} <b>Paid Unlimited Plans:</b>`,
-        '• <b>WEEKLY PRO:</b> <code>$7</code> (7 days — Unlimited)',
-        '• <b>MONTHLY PRO:</b> <code>$15</code> (30 days — Unlimited)',
-        '',
-        '<i>Tap below to request instant activation or contact:</i> 👨‍💻 @tradereyasin7',
-      ].join('\n');
+  const plansBody = renderBotTemplate(
+    'plans_body',
+    lang,
+    {
+      live_limit: FREE_DAILY_LIMITS.LIVE,
+      future_limit: FREE_DAILY_LIMITS.FUTURE,
+      weekly_price: MEMBERSHIP_PLANS.WEEKLY.priceUsd,
+      monthly_price: MEMBERSHIP_PLANS.MONTHLY.priceUsd,
+    },
+    map,
+  );
+
+  const text = [
+    `<blockquote>${header}`,
+    `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
+    `${ce('shield', '🛡️', map)} <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
+    `${ce('volatility', '📊', map)} <b>${isBn ? 'আজকের ফ্রি কোটা' : 'Today Quota'}:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
+    '',
+    plansBody,
+  ].join('\n');
 
   const markup: { inline_keyboard: TgInlineBtn[][] } = {
     inline_keyboard: [
       [
-        makeBtn('brand', 'Request Weekly ($7)', '💎', 'REQ_PLAN:WEEKLY', 'primary', map),
-        makeBtn('crown', 'Request Monthly ($15)', '👑', 'REQ_PLAN:MONTHLY', 'success', map),
+        makeBtn('brand', `Request Weekly ($${MEMBERSHIP_PLANS.WEEKLY.priceUsd})`, '💎', 'REQ_PLAN:WEEKLY', 'primary', map),
+        makeBtn('crown', `Request Monthly ($${MEMBERSHIP_PLANS.MONTHLY.priceUsd})`, '👑', 'REQ_PLAN:MONTHLY', 'success', map),
       ],
       [makeBtn('back', isBn ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
     ],
   };
 
-  void brandIcon;
   await sendOrEditMessage(chatId, text, markup, editMessageId);
 }
 
@@ -1409,17 +1464,12 @@ function buildSignalCaption(params: {
   mtgLabel: string;
   afterQuota: ReturnType<typeof getUserDailyQuota>;
   signalId: string;
+  lang?: 'en' | 'bn';
 }): string {
-  const { best, mode, higherTfLabel, entryTimeSec, mtgLabel, afterQuota, signalId } = params;
+  const { best, mode, higherTfLabel, entryTimeSec, mtgLabel, afterQuota, signalId, lang = 'en' } = params;
   const map = getEmojiMap();
-  const brandIcon = ce('brand', '💎', map);
   const crownIcon = ce('crown', '👑', map);
-  const volIcon = ce('volatility', '📊', map);
-  const pairIcon = ce('pair', '🎯', map);
-  const resIcon = ce('results', '📈', map);
-  const payIcon = ce('payout', '💰', map);
-  const clockIcon = ce('clock', '🕒', map);
-  const shieldIcon = ce('shield', '🛡', map);
+  const quotaIcon = ce('quota', '🆓', map);
   const dirIcon =
     best.direction === 'CALL'
       ? `${ce('call', '🟢', map)} CALL ▲`
@@ -1433,8 +1483,8 @@ function buildSignalCaption(params: {
 
   const quotaLine = !afterQuota.isPaid
     ? mode === 'FUTURE'
-      ? `🆓 <b>Free Quota:</b> <code>${afterQuota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code> Future left today`
-      : `🆓 <b>Free Quota:</b> <code>${afterQuota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> Live left today`
+      ? `${quotaIcon} <b>Free Quota:</b> <code>${afterQuota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code> Future left today`
+      : `${quotaIcon} <b>Free Quota:</b> <code>${afterQuota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> Live left today`
     : `${crownIcon} <b>Plan:</b> <code>UNLIMITED PRO</code>`;
 
   const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
@@ -1443,30 +1493,37 @@ function buildSignalCaption(params: {
   const analysisNote = `${consensusNote} · ${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)}${divNote} · MTF ${best.indicators.mtfTrend}${best.indicators.mtfConfirmed ? ' (Real HTF)' : ''} · CHOP ${best.indicators.choppinessIndex} · ${best.indicators.srContext}${fibNote}`;
   const newsEmoji =
     best.indicators.fundamentalBias === 'BULLISH'
-      ? '🟢'
+      ? ce('call', '🟢', map)
       : best.indicators.fundamentalBias === 'BEARISH'
-        ? '🔴'
-        : '📰';
+        ? ce('put', '🔴', map)
+        : ce('news', '📰', map);
   const newsLine = `${newsEmoji} <b>News Direction:</b> <code>${escapeHtml(best.indicators.fundamentalNote)}</code>`;
   const modeLabel = mode === 'FUTURE' ? 'FUTURE SIGNAL' : mode === 'MANUAL' ? 'MANUAL SIGNAL' : 'AUTO #1 SIGNAL';
 
-  return [
-    `<b>${brandIcon} TRADER EYASIN X PRO · ${modeLabel}</b>`,
-    '',
-    `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
-    `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
-    `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
-    `🔥 <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code> · <code>${best.indicators.agreedStrategies}/60</code>`,
-    `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
-    `⏳ <b>Timeframe:</b> <code>${escapeHtml(tfText)}</code>`,
-    `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
-    `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
-    newsLine,
-    '',
-    `<blockquote>🧠 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
-    quotaLine,
-    '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
-  ].join('\n');
+  return renderBotTemplate(
+    'signal_card',
+    lang,
+    {
+      mode: escapeHtml(modeLabel),
+      asset: escapeHtml(best.name),
+      signal: dirIcon,
+      trend: escapeHtml(describeTrendSummary(best)),
+      score: best.score,
+      category: best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD',
+      agreed: best.indicators.agreedStrategies,
+      total_strategies: best.indicators.totalStrategies,
+      payout: best.payout,
+      price: best.price.toFixed(best.precision),
+      timeframe: escapeHtml(tfText),
+      entry_time: escapeHtml(entryHHMM),
+      mtg: escapeHtml(mtgLabel),
+      id: escapeHtml(signalId),
+      news: newsLine,
+      analysis: escapeHtml(analysisNote),
+      quota: quotaLine,
+    },
+    map,
+  );
 }
 
 async function deliverQualifiedSignal(params: {
@@ -1531,6 +1588,7 @@ async function deliverQualifiedSignal(params: {
     mtgLabel: getMtgLabel(user),
     afterQuota,
     signalId,
+    lang,
   });
 
   const map = getEmojiMap();
@@ -1628,14 +1686,15 @@ async function runBotScanner(
       : `<code>${quota.liveUsedToday + 1}/${FREE_DAILY_LIMITS.LIVE}</code> · <code>${(quota.liveRemaining ?? 1) - 1}</code> left after`
     : '<code>UNLIMITED PRO</code>';
 
-  const liveIcon = ce('live', '⚡', map);
-  const pulseIcon = ce('pulse', '📡', map);
-  const pairIcon = ce('pair', '🎯', map);
-
-  const frame1 =
-    lang === 'bn'
-      ? `${liveIcon} <b>কোয়ান্টাম স্ক্যানার চালু হচ্ছে...</b>\n<code>[███░░░░░░░] 30%</code> · ${escapeHtml(marketFilter)} মার্কেট ফিড\n📊 ${quotaProgress}`
-      : `${liveIcon} <b>Initializing Quantum Scanner...</b>\n<code>[███░░░░░░░] 30%</code> · Syncing ${escapeHtml(marketFilter)} feed\n📊 ${quotaProgress}`;
+  const frame1 = renderBotTemplate(
+    'scan_progress_1',
+    lang,
+    {
+      market_filter: escapeHtml(marketFilter),
+      quota: quotaProgress,
+    },
+    map,
+  );
 
   let statusMsgId = await animateTouchFrame(chatId, editMessageId, frame1);
 
@@ -1647,10 +1706,12 @@ async function runBotScanner(
     const target = mode === 'FUTURE' ? pool.slice(0, 24) : pool;
     const symbols = target.map((m) => m.symbol);
 
-    const frame2 =
-      lang === 'bn'
-        ? `${pulseIcon} <b>${target.length}টি মার্কেট ডিপ-স্ক্যান হচ্ছে (60-Strategy + Real HTF)...</b>\n<code>[███████░░░] 75%</code> · SMC · Quant · OTC Algo Guard`
-        : `${pulseIcon} <b>Deep Scanning ${target.length} Markets (60-Strategy + Real HTF)...</b>\n<code>[███████░░░] 75%</code> · SMC · Quant · OTC Algo Guard`;
+    const frame2 = renderBotTemplate(
+      'scan_progress_2',
+      lang,
+      { count: target.length },
+      map,
+    );
 
     const higherTf = getHigherTimeframeSec(tfSec);
     const recentLossMap = getRecentUnsuccessfulSymbols(config.loss_cooldown_min);
@@ -1726,24 +1787,17 @@ async function runBotScanner(
         .slice(0, 4)
         .map((a) => `• <b>${escapeHtml(a.name)}</b> (<code>${a.payout}%</code>): Score <code>${a.score}</code> — <i>${escapeHtml(a.rejectionReasons[0] || 'Filtered')}</i>`)
         .join('\n');
-      const msg =
-        lang === 'bn'
-          ? [
-              '<blockquote><b>⚠️ NO VALID SIGNAL</b>',
-              `🔍 <b>স্ক্যান করা হয়েছে:</b> <code>${analyses.length}</code> টি মার্কেট (<code>${escapeHtml(marketFilter)}</code> · <code>${escapeHtml(formatTimeframeLabel(tfSec).toUpperCase())}</code>)</blockquote>`,
-              '',
-              '<i>কোনো মার্কেট কোয়ালিটি থ্রেশহোল্ড পূরণ করেনি — নিরাপত্তার জন্য সিগন্যাল ফোর্স করা হয়নি।</i>',
-              '',
-              topDiag,
-            ].join('\n')
-          : [
-              '<blockquote><b>⚠️ NO VALID SIGNAL</b>',
-              `🔍 <b>Scanned:</b> <code>${analyses.length}</code> markets (<code>${escapeHtml(marketFilter)}</code> · <code>${escapeHtml(formatTimeframeLabel(tfSec).toUpperCase())}</code>)</blockquote>`,
-              '',
-              '<i>No market satisfied all quality gates — signal safely withheld.</i>',
-              '',
-              topDiag,
-            ].join('\n');
+      const msg = renderBotTemplate(
+        'no_signal_auto',
+        lang,
+        {
+          count: analyses.length,
+          market_filter: escapeHtml(marketFilter),
+          tf: escapeHtml(formatTimeframeLabel(tfSec).toUpperCase()),
+          top_diagnostics: topDiag,
+        },
+        map,
+      );
 
       const noSignalMiniAppUrl = mode === 'FUTURE' ? getMiniAppTabUrl('FUTURE') : getMiniAppUrl();
       const noSignalRows: TgInlineBtn[][] = [
@@ -1771,10 +1825,7 @@ async function runBotScanner(
       return;
     }
 
-    const frame3 =
-      lang === 'bn'
-        ? `${pairIcon} <b>#1 সেরা সেটআপ লক হয়েছে: ${escapeHtml(best.name)}</b>\n<code>[██████████] 100%</code> · HD চার্ট তৈরি হচ্ছে...`
-        : `${pairIcon} <b>#1 Setup Locked: ${escapeHtml(best.name)}</b>\n<code>[██████████] 100%</code> · Rendering HD Chart...`;
+    const frame3 = renderBotTemplate('scan_locked', lang, { asset: escapeHtml(best.name) }, map);
     statusMsgId = await animateTouchFrame(chatId, statusMsgId, frame3);
 
     await deliverQualifiedSignal({
@@ -1868,12 +1919,18 @@ async function runManualPairSignal(
     });
 
     if (!analysis.qualified || analysis.direction === 'NEUTRAL') {
-      const msg = [
-        `<blockquote><b>⚠️ NO VALID SIGNAL — ${escapeHtml(analysis.name)}</b>`,
-        `📊 <b>Score:</b> <code>${analysis.score}/100</code> (Min <code>${config.min_score}</code>) · <b>Payout:</b> <code>${analysis.payout}%</code></blockquote>`,
-        '',
-        `<i>Reason: ${escapeHtml(analysis.rejectionReasons.join(' · ') || 'No clear directional edge')}</i>`,
-      ].join('\n');
+      const msg = renderBotTemplate(
+        'no_signal_manual',
+        lang,
+        {
+          asset: escapeHtml(analysis.name),
+          score: analysis.score,
+          min_score: config.min_score,
+          payout: analysis.payout,
+          reasons: escapeHtml(analysis.rejectionReasons.join(' · ') || 'No clear directional edge'),
+        },
+        map,
+      );
 
       const manualMiniAppUrl = getMiniAppUrl();
       const manualNoSigRows: TgInlineBtn[][] = [
@@ -1983,34 +2040,31 @@ async function sendTradeResultCard(
           : 'LOSS';
 
   const isWin = outcomeShort === 'WIN' || outcomeShort === 'MTG 1 WIN';
-  const winIcon = ce('win', '🏆', map);
-  const lossIcon = ce('loss', '💔', map);
-  const brandIcon = ce('brand', '💎', map);
 
   const outcomeBanner =
     outcomeShort === 'WIN'
-      ? `💸💵 ${winIcon} <b>WIN · CASH IN!</b> ${winIcon} 💵💸`
+      ? renderBotTemplate('win_banner', lang, {}, map)
       : outcomeShort === 'MTG 1 WIN'
-        ? `💸🪙 ${winIcon} <b>MTG 1 WIN · CASH IN!</b> ${winIcon} 🪙💸`
+        ? renderBotTemplate('mtg_banner', lang, {}, map)
         : outcomeShort === 'DRAW'
-          ? '⚖️ <b>DRAW</b> ⚖️'
-          : `${lossIcon} <b>LOSS</b> ${lossIcon}`;
+          ? renderBotTemplate('draw_banner', lang, {}, map)
+          : renderBotTemplate('loss_banner', lang, {}, map);
 
   const exitPrice = sig.mtg_1_price ?? sig.settlement_price ?? sig.reference_price;
 
-  const caption = [
-    '<b>🚩 TRADE RESULT</b>',
-    '',
-    `${ce('volatility', '📊', map)} <b>Asset:</b> <code>${escapeHtml(sig.market_name)}</code>`,
-    `${ce('pair', '🎯', map)} <b>Signal:</b> <b>${dirIcon}</b>`,
-    `${ce('clock', '🕒', map)} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
-    '',
-    `<blockquote>${outcomeBanner}`,
-    `📉 <b>Entry:</b> <code>${sig.reference_price.toFixed(sig.precision)}</code>`,
-    `📈 <b>Exit:</b> <code>${exitPrice.toFixed(sig.precision)}</code></blockquote>`,
-    '',
-    `${brandIcon} <b>TRADER EYASIN X PRO</b> · 👨‍💻 @tradereyasin7`,
-  ].join('\n');
+  const caption = renderBotTemplate(
+    'trade_result_card',
+    lang,
+    {
+      outcome_banner: outcomeBanner,
+      asset: escapeHtml(sig.market_name),
+      signal: dirIcon,
+      entry_time: escapeHtml(entryHHMM),
+      entry_price: sig.reference_price.toFixed(sig.precision),
+      exit_price: exitPrice.toFixed(sig.precision),
+    },
+    map,
+  );
 
   let candles: Array<{ time: number; open: number; high: number; low: number; close: number }> = [];
   try {
@@ -2372,13 +2426,7 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
         : '📰 <b>Analyzing Live Economic News & Currency Direction...</b>\n<code>[██████░░░░] 65%</code>',
     );
     const report = await getLiveNewsDirectionReport(true);
-    const sections: string[] = [
-      `<blockquote><b>📰 LIVE NEWS DIRECTION & MACRO OUTLOOK</b>`,
-      lang === 'bn'
-        ? `<i>ফরেক্স ইকোনমিক ডেটা (Actual vs Forecast) বিশ্লেষণ করে পেয়ারের দিকনির্দেশনা ও হাই-ইমপ্যাক্ট ব্ল্যাকআউট সতর্কতা</i></blockquote>`
-        : `<i>Real-time Actual vs Forecast economic prints · Currency strength & pair direction</i></blockquote>`,
-      '',
-    ];
+    const sections: string[] = [renderBotTemplate('news_header', lang, {}, map), ''];
 
     if (report.pairDirections.length > 0) {
       sections.push(`<b>🎯 ${lang === 'bn' ? 'নিউজ অনুযায়ী পেয়ার ডিরেকশন:' : 'News-Driven Pair Directions:'}</b>`);
@@ -2431,21 +2479,7 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
   if (tool === 'AISCAN') {
     const aiMiniUrl = getMiniAppTabUrl('AISCAN');
     const isPaid = isMembershipActive(user) || isBotOwner(user.telegram_id);
-    const body =
-      lang === 'bn'
-        ? [
-            `<blockquote><b>🤖 GEMINI AI CHART SCAN</b>`,
-            isPaid
-              ? `আপনার যেকোনো ট্রেডিং চার্টের স্ক্রিনশট <b>সরাসরি এই চ্যাটে ছবি হিসেবে পাঠান</b> — আমাদের Gemini Vision AI + 60-Strategy ইঞ্জিন সাথে সাথে ডিরেকশন (` +
-                `CALL / PUT), ট্রেন্ড, প্যাটার্ন এবং S/R লেভেল বলে দেবে!</blockquote>`
-              : `এটি একটি <b>Pro ফিচার</b>। Weekly ($7) বা Monthly ($15) প্ল্যান অ্যাক্টিভ করলে চ্যাটে ছবি পাঠিয়ে সরাসরি Gemini AI Chart Scan ব্যবহার করতে পারবেন।</blockquote>`,
-          ].join('\n')
-        : [
-            `<blockquote><b>🤖 GEMINI AI CHART SCAN</b>`,
-            isPaid
-              ? `Send any trading chart screenshot <b>as a photo right here in chat</b> and Gemini Vision AI will scan candlestick patterns, S/R levels, and CALL/PUT direction instantly!</blockquote>`
-              : `This is a <b>Pro feature</b>. Activate Weekly ($7) or Monthly ($15) to scan chart screenshots directly in chat.</blockquote>`,
-          ].join('\n');
+    const body = renderBotTemplate(isPaid ? 'ai_scan_prompt_pro' : 'ai_scan_prompt_free', lang, {}, map);
     const aiKeyboard: TgInlineBtn[][] = [
       ...(aiMiniUrl ? [[{ text: '🤖 Open AI Scan in Mini App', web_app: { url: aiMiniUrl }, style: 'primary' as const }]] : []),
       ...(!isPaid ? [[makeBtn('crown', lang === 'bn' ? 'প্রো প্ল্যান দেখুন' : 'View Pro Plans', '👑', 'TOOL:PLANS', 'success', map)]] : []),
@@ -2493,18 +2527,20 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
       ? formatBdDateTime(freshUser.membership_expires_at)
       : 'None';
 
+    const devLine = renderBotTemplate('developer_line', lang, {}, map);
+    const brandPlain = escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || 'TRADER EYASIN X PRO');
     const displayUser = freshUser.username ? `@${freshUser.username}` : freshUser.first_name || tgId;
     const lines = [
-      `<blockquote><b>${ce('results', '📈', map)} TRADER EYASIN X PRO — RESULTS</b>`,
+      `<blockquote><b>${ce('results', '📈', map)} ${brandPlain} — RESULTS</b>`,
       `👤 <b>User:</b> ${escapeHtml(displayUser)} (<code>${escapeHtml(tgId)}</code>)`,
       `${ce('crown', '👑', map)} <b>Plan:</b> <code>${escapeHtml(freshUser.membership_plan === 'NONE' ? 'FREE' : freshUser.membership_plan)}</code> · <code>${escapeHtml(freshUser.membership_status)}</code>`,
       ...(quota.isPaid
         ? [`⏳ <b>Expiry:</b> <code>${escapeHtml(expiry)}</code> (<code>UNLIMITED</code>)`]
-        : [`🆓 <b>Today Quota:</b> Live <code>${quota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${quota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`]),
+        : [`${ce('quota', '🆓', map)} <b>Today Quota:</b> Live <code>${quota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${quota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`]),
       '</blockquote>',
       '',
       `${ce('volatility', '📊', map)} <b>Total Signals:</b> <code>${stats.totalSignals}</code>`,
-      `${ce('win', '🏆', map)} <b>Win:</b> <code>${stats.verifiedAccurate}</code> · ${ce('loss', '💔', map)} <b>Loss:</b> <code>${stats.verifiedUnsuccessful}</code> · ⚖️ <b>Draw:</b> <code>${stats.drawSignals}</code>`,
+      `${ce('win', '🏆', map)} <b>Win:</b> <code>${stats.verifiedAccurate}</code> · ${ce('loss', '💔', map)} <b>Loss:</b> <code>${stats.verifiedUnsuccessful}</code> · ${ce('draw', '⚖️', map)} <b>Draw:</b> <code>${stats.drawSignals}</code>`,
       `${ce('pair', '🎯', map)} <b>Accuracy:</b> <code>${stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}</code>`,
       `${ce('shield', '🛡', map)} <b>MTG 1:</b> <code>${stats.mtg1Accurate}/${stats.mtg1Total}</code> (<code>${stats.mtg1AccuracyPct !== null ? `${stats.mtg1AccuracyPct}%` : '—'}</code>)`,
       `${ce('live', '⚡', map)} <b>Sure Shot:</b> <code>${stats.sureShotAccurate}/${stats.sureShotTotal}</code> (<code>${stats.sureShotAccuracyPct !== null ? `${stats.sureShotAccuracyPct}%` : '—'}</code>)`,
@@ -2516,7 +2552,7 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
           ]
         : []),
       '',
-      '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
+      devLine,
     ];
     await sendOrEditMessage(chatId, lines.join('\n'), menuBtn, activeEditId);
     return;
@@ -2828,24 +2864,21 @@ function formatChannelIntervalLabel(intervalMin: number): string {
 
 function buildChannelWelcomeText(ch: SignalChannelRow): string {
   const map = getEmojiMap();
-  const brandIcon = ce('brand', '💎', map);
-  const autoIcon = ce('auto', '🤖', map);
-  const clockIcon = ce('clock', '🕒', map);
-  const shieldIcon = ce('shield', '🛡', map);
   const tfLabel = formatTimeframeLabel(ch.tf_sec).toUpperCase();
   const gapLabel = formatChannelIntervalLabel(ch.interval_min);
-
-  return [
-    `<b>${brandIcon} TRADER EYASIN X PRO — CHANNEL AUTO SIGNAL ACTIVATED!</b>`,
-    '',
-    `<blockquote>${autoIcon} <b>Channel:</b> ${escapeHtml(ch.title)}`,
-    `✅ <b>Status:</b> <code>LIVE AUTO SIGNAL ON (24/7)</code>`,
-    `${clockIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(ch.market_filter)}</code> · <code>${escapeHtml(gapLabel)}</code>`,
-    `${shieldIcon} <b>MTG:</b> <code>${ch.allow_mtg ? '1-Step MTG' : 'Direct Only'}</code> · <b>Auto Results:</b> <code>${ch.post_results ? 'ON' : 'OFF'}</code></blockquote>`,
-    '',
-    '📡 <i>Qualified high-probability #1 setups and verified WIN/LOSS screenshots will auto-post here 24/7.</i>',
-    '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
-  ].join('\n');
+  return renderBotTemplate(
+    'channel_welcome',
+    'en',
+    {
+      channel_title: escapeHtml(ch.title),
+      tf: escapeHtml(tfLabel),
+      market_filter: escapeHtml(ch.market_filter),
+      pace: escapeHtml(gapLabel),
+      mtg: ch.allow_mtg ? '1-Step MTG' : 'Direct Only',
+      auto_results: ch.post_results ? 'ON' : 'OFF',
+    },
+    map,
+  );
 }
 
 function buildChannelSignalCaption(
@@ -2855,14 +2888,6 @@ function buildChannelSignalCaption(
   signalId: string,
 ): string {
   const map = getEmojiMap();
-  const brandIcon = ce('brand', '💎', map);
-  const crownIcon = ce('crown', '👑', map);
-  const volIcon = ce('volatility', '📊', map);
-  const pairIcon = ce('pair', '🎯', map);
-  const resIcon = ce('results', '📈', map);
-  const payIcon = ce('payout', '💰', map);
-  const clockIcon = ce('clock', '🕒', map);
-  const shieldIcon = ce('shield', '🛡️', map);
   const dirIcon =
     best.direction === 'CALL'
       ? `${ce('call', '🟢', map)} CALL ▲`
@@ -2873,23 +2898,26 @@ function buildChannelSignalCaption(
   const analysisNote = `${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)} · MTF ${best.indicators.mtfTrend} · ${best.indicators.srContext}${fibNote}`;
   const mtgLabel = ch.allow_mtg ? '1-Step MTG' : 'Direct Only';
 
-  return [
-    `<b>${brandIcon} TRADER EYASIN X PRO · CHANNEL AUTO SIGNAL</b>`,
-    '',
-    `${volIcon} <b>Asset:</b> <code>${escapeHtml(best.name)}</code>`,
-    `${pairIcon} <b>Signal:</b> <b>${dirIcon}</b>`,
-    `${resIcon} <b>Trend:</b> <code>${escapeHtml(describeTrendSummary(best))}</code>`,
-    `🔥 <b>Score:</b> <code>${best.score}/100 (${best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD'})</code>`,
-    `${payIcon} <b>Payout:</b> <code>${best.payout}%</code> · <b>Ref:</b> <code>${best.price.toFixed(best.precision)}</code>`,
-    `⏳ <b>Timeframe:</b> <code>${escapeHtml(best.timeframeLabel.toUpperCase())}</code>`,
-    `${clockIcon} <b>Entry Time:</b> <code>${escapeHtml(entryHHMM)}</code>`,
-    `${shieldIcon} <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code> · <b>ID:</b> <code>${escapeHtml(signalId)}</code>`,
-    `📰 <b>News Direction:</b> <code>${escapeHtml(best.indicators.fundamentalNote)}</code>`,
-    '',
-    `<blockquote>🧠 <b>Analysis:</b> ${escapeHtml(analysisNote)}</blockquote>`,
-    `${crownIcon} <b>Channel Broadcast:</b> <code>AUTO 24/7</code>`,
-    '💎 <b>Developer:</b> 👨‍💻 @tradereyasin7',
-  ].join('\n');
+  return renderBotTemplate(
+    'channel_signal_card',
+    'en',
+    {
+      asset: escapeHtml(best.name),
+      signal: dirIcon,
+      trend: escapeHtml(describeTrendSummary(best)),
+      score: best.score,
+      category: best.category === 'SURE_SHOT' ? 'SURE SHOT' : 'STANDARD',
+      payout: best.payout,
+      price: best.price.toFixed(best.precision),
+      timeframe: escapeHtml(best.timeframeLabel.toUpperCase()),
+      entry_time: escapeHtml(entryHHMM),
+      mtg: escapeHtml(mtgLabel),
+      id: escapeHtml(signalId),
+      news: escapeHtml(best.indicators.fundamentalNote),
+      analysis: escapeHtml(analysisNote),
+    },
+    map,
+  );
 }
 
 async function deliverChannelSignal(
@@ -3166,25 +3194,23 @@ export async function startChannelSession(
   }) ?? ch;
 
   const map = getEmojiMap();
-  const brandIcon = ce('brand', '🚀', map);
-  const clockIcon = ce('clock', '🕒', map);
-  const shieldIcon = ce('shield', '🛡', map);
   const bdTime = formatBdHHMM(Math.floor(nowMs / 1000));
   const tfLabel = formatTimeframeLabel(updated.tf_sec).toUpperCase();
   const mtgLabel = updated.allow_mtg ? '1-Step MTG Allowed' : 'Direct Entry Only';
   const gapLabel = updated.interval_min <= 0 ? 'After Each Result (1-by-1)' : `Every ${updated.interval_min}m (Continuous)`;
 
-  const text = [
-    `<b>${brandIcon} TRADER EYASIN X PRO · SESSION STARTED</b>`,
-    '',
-    `🟢 <b>Status:</b> <code>LIVE 24/7 AUTO SIGNALS ON</code>`,
-    `📊 <b>Market Mode:</b> <code>${updated.market_filter}</code> · ⏱ <b>TF:</b> <code>${tfLabel}</code> · 🔄 <b>Pace:</b> <code>${escapeHtml(gapLabel)}</code>`,
-    `${shieldIcon} <b>Risk Rule:</b> <code>${mtgLabel}</code>`,
-    `${clockIcon} <b>Started At:</b> <code>${bdTime}</code>`,
-    '',
-    `<blockquote>⚡ <b>60-Strategy Quantum Scanner is LIVE!</b>\nSignals will keep dropping automatically until Close Session is pressed — WIN/LOSS results verify automatically.</blockquote>`,
-    '🛡️ <b>Admin:</b> 👨‍💻 @tradereyasin7',
-  ].join('\n');
+  const text = renderBotTemplate(
+    'channel_session_start',
+    'en',
+    {
+      market_filter: escapeHtml(updated.market_filter),
+      tf: escapeHtml(tfLabel),
+      pace: escapeHtml(gapLabel),
+      mtg: escapeHtml(mtgLabel),
+      started_at: escapeHtml(bdTime),
+    },
+    map,
+  );
 
   const res = await callTelegramApiRaw('sendMessage', {
     chat_id: numericChatId,
@@ -3233,25 +3259,25 @@ export async function closeChannelSession(
   }
 
   const map = getEmojiMap();
-  const brandIcon = ce('brand', '🏁', map);
-  const resIcon = ce('results', '📈', map);
-  const crownIcon = ce('crown', '🏆', map);
   const bdTime = formatBdHHMM(Math.floor(nowMs / 1000));
   const totalWins = stats.directWins + stats.mtgWins;
   const wrText = stats.winRatePct !== null ? `${stats.winRatePct}%` : 'N/A';
 
-  const text = [
-    `<b>${brandIcon} TRADER EYASIN X PRO · SESSION CLOSED</b>`,
-    '',
-    `🔴 <b>Status:</b> <code>SESSION COMPLETED (AUTO OFF)</code> · 🕒 <b>Closed:</b> <code>${bdTime}</code>`,
-    `${resIcon} <b>Total Signals:</b> <code>${stats.total}</code>`,
-    `✅ <b>Total Wins:</b> <code>${totalWins}</code> (<code>${stats.directWins}</code> Direct + <code>${stats.mtgWins}</code> MTG)`,
-    `❌ <b>Losses:</b> <code>${stats.losses}</code> · ➖ <b>Draws:</b> <code>${stats.draws}</code>`,
-    `${crownIcon} <b>Session Win Rate:</b> <code>${wrText}</code>`,
-    '',
-    `<blockquote>🛡️ <b>Stay Disciplined!</b> Book your profits & wait for the next live session announcement.</blockquote>`,
-    '🛡️ <b>Admin:</b> 👨‍💻 @tradereyasin7',
-  ].join('\n');
+  const text = renderBotTemplate(
+    'channel_session_close',
+    'en',
+    {
+      closed_at: escapeHtml(bdTime),
+      total: stats.total,
+      total_wins: totalWins,
+      direct_wins: stats.directWins,
+      mtg_wins: stats.mtgWins,
+      losses: stats.losses,
+      draws: stats.draws,
+      win_rate: escapeHtml(wrText),
+    },
+    map,
+  );
 
   const res = await callTelegramApiRaw('sendMessage', {
     chat_id: numericChatId,
@@ -3883,22 +3909,31 @@ export async function testCustomEmojiInTelegram(slot?: string): Promise<{
       ok: false,
       textEmojiOk: false,
       buttonEmojiOk: false,
-      error: 'Save at least one custom_emoji_id first before testing.',
+      error: 'Save at least one custom emoji or fallback emoji first before testing.',
     };
   }
   const chatId = Number(targetOwnerId);
   const slotMeta = BOT_EMOJI_SLOTS.find((s) => s.slot === entry.slot);
   const label = slotMeta ? slotMeta.label.replace(/^[^\w\s]+\s*/, '').trim() || entry.slot : entry.slot;
-  const textHtml = `🧪 <b>Premium Emoji Test (<code>${escapeHtml(entry.slot)}</code>):</b> <tg-emoji emoji-id="${entry.emoji_id}">${escapeHtml(entry.fallback)}</tg-emoji>`;
+  const hasPremiumId = /^\d{10,25}$/.test(entry.emoji_id || '');
+  const textHtml = hasPremiumId
+    ? `🧪 <b>Premium Emoji Test (<code>${escapeHtml(entry.slot)}</code>):</b> <tg-emoji emoji-id="${entry.emoji_id}">${escapeHtml(entry.fallback)}</tg-emoji>`
+    : `🧪 <b>Manual Emoji Test (<code>${escapeHtml(entry.slot)}</code>):</b> ${escapeHtml(entry.fallback)}`;
   const markup = {
     inline_keyboard: [
       [
-        {
-          text: label,
-          callback_data: 'TOOL:MENU',
-          icon_custom_emoji_id: entry.emoji_id,
-          style: 'success',
-        },
+        hasPremiumId
+          ? {
+              text: label,
+              callback_data: 'TOOL:MENU',
+              icon_custom_emoji_id: entry.emoji_id,
+              style: 'success',
+            }
+          : {
+              text: `${entry.fallback} ${label}`,
+              callback_data: 'TOOL:MENU',
+              style: 'success',
+            },
       ],
     ],
   };
@@ -3915,7 +3950,9 @@ export async function testCustomEmojiInTelegram(slot?: string): Promise<{
       ok: true,
       textEmojiOk: true,
       buttonEmojiOk: true,
-      message: `Live test sent to TG ID ${targetOwnerId}! Both <tg-emoji> and button icon rendered.`,
+      message: hasPremiumId
+        ? `Live test sent to TG ID ${targetOwnerId}! Both <tg-emoji> and button icon rendered.`
+        : `Manual emoji test sent to TG ID ${targetOwnerId}!`,
     };
   }
 
@@ -3948,6 +3985,84 @@ export async function testCustomEmojiInTelegram(slot?: string): Promise<{
         : undefined,
     error: botState.lastEmojiError,
   };
+}
+
+export async function testBotMessageTemplateInTelegram(
+  key: string,
+  lang: 'en' | 'bn' = 'en',
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const targetOwnerId = getBotOwnerId();
+  if (!targetOwnerId || !/^\d{4,20}$/.test(targetOwnerId)) {
+    return { ok: false, error: 'Set your Bot Owner Telegram ID first in the Emojis tab.' };
+  }
+  const map = getEmojiMap();
+  const sampleVars: Record<string, string | number> = {
+    plan_line: `${ce('crown', '👑', map)} <b>Plan:</b> <code>MONTHLY PRO</code> · ✨ <code>UNLIMITED</code>`,
+    setup_line: `${ce('settings', '⚙️', map)} <b>Setup:</b> <code>M1</code> · <code>OTC</code> · <code>1-Step MTG</code>`,
+    today_line: `${ce('results', '📈', map)} <b>Today:</b> <code>14W - 1L</code>`,
+    market_filter: 'OTC',
+    quota: 'UNLIMITED PRO',
+    count: 24,
+    asset: 'EURUSD OTC',
+    mode: 'AUTO #1 SIGNAL',
+    signal: `${ce('call', '🟢', map)} CALL ▲`,
+    trend: 'Uptrend Follow',
+    score: 91,
+    category: 'SURE SHOT',
+    agreed: 54,
+    total_strategies: 60,
+    payout: 92,
+    price: '1.08420',
+    timeframe: 'M1',
+    entry_time: '21:15',
+    mtg: '1-Step MTG',
+    id: 'SIG-PREVIEW',
+    news: `${ce('news', '📰', map)} <b>News Direction:</b> <code>Bullish USD bias</code>`,
+    analysis: '54/60 Strategies (90%) · Bullish Engulfing · BOS · ADX 34 · RSI 58.2 · MTF BULLISH',
+    channel_title: 'VIP Signals Channel',
+    tf: 'M1',
+    pace: '1m',
+    auto_results: 'ON',
+    started_at: '21:00',
+    closed_at: '22:00',
+    total: 15,
+    total_wins: 14,
+    direct_wins: 11,
+    mtg_wins: 3,
+    losses: 1,
+    draws: 0,
+    win_rate: '93.3%',
+    top_diagnostics: '• <b>EUR/USD OTC</b> (<code>91%</code>): Score <code>68</code> — <i>Ranging filter</i>',
+    min_score: 72,
+    reasons: 'Score below threshold',
+    outcome_banner: renderBotTemplate('win_banner', lang, {}, map),
+    entry_price: '1.08420',
+    exit_price: '1.08465',
+    engine: 'GEMINI VISION AI',
+    pair: 'EURUSD OTC',
+    direction: '🟢 CALL ▲',
+    confidence: 88,
+    pattern: 'Bullish Pinbar',
+    sr: 'Strong Support 1.0840',
+    entry: 'Next M1 Candle CALL',
+    summary: 'Strong buyer rejection from demand zone aligned with EMA 9/21 crossover.',
+    highlights: '\n• Clean higher low\n• Volume spike on breakout',
+    notice: '',
+    limit: 5,
+    live_limit: FREE_DAILY_LIMITS.LIVE,
+    future_limit: FREE_DAILY_LIMITS.FUTURE,
+    weekly_price: MEMBERSHIP_PLANS.WEEKLY.priceUsd,
+    monthly_price: MEMBERSHIP_PLANS.MONTHLY.priceUsd,
+    plan: 'MONTHLY',
+    payment_id: 108,
+    tg_id: targetOwnerId,
+  };
+  const rendered = renderBotTemplate(key, lang, sampleVars, map);
+  const res = await sendOrEditMessage(Number(targetOwnerId), `🧪 <b>Preview (<code>${escapeHtml(key)}</code> · ${lang.toUpperCase()}):</b>\n\n${rendered}`);
+  if (res) {
+    return { ok: true, message: `Preview sent to Owner TG ID ${targetOwnerId}!` };
+  }
+  return { ok: false, error: 'Failed to send preview message to Telegram.' };
 }
 
 async function handleOwnerCustomEmojiMessage(
@@ -4454,9 +4569,16 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         const map = getEmojiMap();
         await sendOrEditMessage(
           chatId,
-          lang === 'bn'
-            ? `<blockquote>✅ <b>${plan} প্ল্যান রিকোয়েস্ট (#${rec.id}) জমা হয়েছে!</b>\n📌 স্ট্যাটাস: <code>PENDING_VERIFICATION</code>\n🆔 আপনার TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nঅ্যাক্টিভেশনের জন্য যোগাযোগ করুন: 👨‍💻 @tradereyasin7`
-            : `<blockquote>✅ <b>${plan} activation request (#${rec.id}) submitted!</b>\n📌 Status: <code>PENDING_VERIFICATION</code>\n🆔 Your TG ID: <code>${escapeHtml(tgId)}</code></blockquote>\n\nContact 👨‍💻 @tradereyasin7 to activate your Unlimited Pro plan.`,
+          renderBotTemplate(
+            'plan_request_confirm',
+            lang,
+            {
+              plan,
+              payment_id: rec.id,
+              tg_id: escapeHtml(tgId),
+            },
+            map,
+          ),
           {
             inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
           },
@@ -4549,19 +4671,25 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         ? `\n\nℹ️ <i>${escapeHtml(analysis.fallbackNotice)}</i>`
         : '';
 
-      const replyHtml = [
-        `<b>🤖 AI CHART SCAN RESULT</b>`,
-        `⚡ <b>Engine:</b> <code>${engineBadge}</code>`,
-        '',
-        `📊 <b>Pair &amp; TF:</b> <code>${escapeHtml(analysis.detectedPair)} · ${escapeHtml(analysis.detectedTimeframe)}</code>`,
-        `🎯 <b>Direction:</b> <b>${dirBadge}</b> (<code>${analysis.confidence}%</code>)`,
-        `📈 <b>Trend:</b> <code>${escapeHtml(analysis.trend)}</code>`,
-        `🕯 <b>Pattern:</b> <code>${escapeHtml(analysis.pattern)}</code>`,
-        `📍 <b>S/R:</b> <code>${escapeHtml(analysis.supportResistance)}</code>`,
-        `⏱ <b>Entry:</b> <code>${escapeHtml(analysis.entryAdvice)}</code>`,
-        '',
-        `<blockquote>🧠 ${escapeHtml(analysis.summary)}${highlightsBlock}</blockquote>${noticeLine}`,
-      ].join('\n');
+      const replyHtml = renderBotTemplate(
+        'ai_scan_result',
+        lang,
+        {
+          engine: engineBadge,
+          pair: escapeHtml(analysis.detectedPair),
+          tf: escapeHtml(analysis.detectedTimeframe),
+          direction: dirBadge,
+          confidence: analysis.confidence,
+          trend: escapeHtml(analysis.trend),
+          pattern: escapeHtml(analysis.pattern),
+          sr: escapeHtml(analysis.supportResistance),
+          entry: escapeHtml(analysis.entryAdvice),
+          summary: escapeHtml(analysis.summary),
+          highlights: highlightsBlock,
+          notice: noticeLine,
+        },
+        map,
+      );
 
       const aiMiniUrl = getMiniAppTabUrl('AISCAN');
       await sendOrEditMessage(

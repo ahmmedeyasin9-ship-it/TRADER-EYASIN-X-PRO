@@ -1,6 +1,8 @@
 import type {
   AdminUserItem,
   AiChartScanResult,
+  BotEmojiSlotMeta,
+  BotMessageTemplateItem,
   CheckListResponse,
   DailySignalQuota,
   EconomicCalendarResponse,
@@ -40,10 +42,14 @@ export function getAdminToken(): string | null {
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  canForceSave?: boolean;
+  cleanId?: string;
+  constructor(message: string, status: number, code?: string, extra?: { canForceSave?: boolean; cleanId?: string }) {
     super(message);
     this.status = status;
     this.code = code;
+    this.canForceSave = extra?.canForceSave;
+    this.cleanId = extra?.cleanId;
   }
 }
 
@@ -63,9 +69,18 @@ async function requestJson<T>(
   }
 
   const res = await fetch(url, { ...options, headers });
-  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; code?: string };
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    code?: string;
+    canForceSave?: boolean;
+    cleanId?: string;
+  };
   if (!res.ok || data.ok === false) {
-    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data.code);
+    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data.code, {
+      canForceSave: data.canForceSave,
+      cleanId: data.cleanId,
+    });
   }
   return data as T;
 }
@@ -281,7 +296,7 @@ export const api = {
       ok: true;
       ownerTelegramId: string;
       lastEmojiError?: string | null;
-      slots: Array<{ slot: string; label: string; defaultFallback: string }>;
+      slots: BotEmojiSlotMeta[];
       emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
     }>('/api/admin/custom-emojis', {}, 'admin'),
 
@@ -292,17 +307,33 @@ export const api = {
       'admin',
     ),
 
-  adminUpdateCustomEmoji: (slot: string, emojiId: string, fallback: string) =>
+  adminUpdateCustomEmoji: (
+    slot: string,
+    emojiId: string,
+    fallback: string,
+    opts?: { force_manual?: boolean; clear?: boolean },
+  ) =>
     requestJson<{
       ok: true;
       cleanId?: string;
+      verified?: boolean;
+      cleared?: boolean;
+      manualFallbackSaved?: boolean;
       verifiedEmoji?: string | null;
       setName?: string | null;
       lastEmojiError?: string | null;
       emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
     }>(
       `/api/admin/custom-emojis/${encodeURIComponent(slot)}`,
-      { method: 'PUT', body: JSON.stringify({ emoji_id: emojiId, fallback }) },
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          emoji_id: emojiId,
+          fallback,
+          force_manual: Boolean(opts?.force_manual),
+          clear: Boolean(opts?.clear),
+        }),
+      },
       'admin',
     ),
 
@@ -338,6 +369,42 @@ export const api = {
     requestJson<{ ok: true; emojis: Record<string, { slot: string; emoji_id: string; fallback: string }> }>(
       '/api/admin/custom-emojis/reset',
       { method: 'POST' },
+      'admin',
+    ),
+
+  adminGetBotMessages: () =>
+    requestJson<{
+      ok: true;
+      ownerTelegramId: string;
+      templates: BotMessageTemplateItem[];
+      emojiSlots: BotEmojiSlotMeta[];
+    }>('/api/admin/bot-messages', {}, 'admin'),
+
+  adminUpdateBotMessage: (key: string, textEn: string, textBn: string) =>
+    requestJson<{
+      ok: true;
+      template: BotMessageTemplateItem;
+      templates: BotMessageTemplateItem[];
+    }>(
+      `/api/admin/bot-messages/${encodeURIComponent(key)}`,
+      { method: 'PUT', body: JSON.stringify({ text_en: textEn, text_bn: textBn }) },
+      'admin',
+    ),
+
+  adminResetBotMessages: (key?: string) =>
+    requestJson<{
+      ok: true;
+      templates: BotMessageTemplateItem[];
+    }>(
+      '/api/admin/bot-messages/reset',
+      { method: 'POST', body: JSON.stringify(key ? { key } : {}) },
+      'admin',
+    ),
+
+  adminTestBotMessage: (key: string, lang: 'en' | 'bn' = 'en') =>
+    requestJson<{ ok: boolean; message?: string; error?: string }>(
+      `/api/admin/bot-messages/${encodeURIComponent(key)}/test`,
+      { method: 'POST', body: JSON.stringify({ lang }) },
       'admin',
     ),
 

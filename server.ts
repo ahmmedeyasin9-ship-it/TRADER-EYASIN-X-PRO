@@ -19,6 +19,7 @@ import {
   extractCustomEmojiId,
   FREE_DAILY_LIMITS,
   getBotCustomEmojis,
+  getBotMessageTemplateCatalog,
   getBotSetting,
   getRecentUnsuccessfulSymbols,
   getScannerConfig,
@@ -32,8 +33,11 @@ import {
   insertSignal,
   listSignalChannels,
   MEMBERSHIP_PLANS,
+  resetAllBotMessageTemplates,
   resetBotCustomEmojis,
+  resetBotMessageTemplate,
   setBotCustomEmoji,
+  setBotMessageTemplate,
   setBotSetting,
   updateScannerConfig,
   updateSignalChannelSettings,
@@ -81,6 +85,7 @@ import {
   isBotOwner,
   setBotOwnerId,
   startChannelSession,
+  testBotMessageTemplateInTelegram,
   testCustomEmojiInTelegram,
   triggerImmediateChannelSignal,
   verifyTelegramCustomEmoji,
@@ -1445,17 +1450,41 @@ async function createServer() {
   app.put('/api/admin/custom-emojis/:slot', requireAdminAuth, async (req, res) => {
     try {
       const { slot } = req.params;
-      if (!BOT_EMOJI_SLOTS.some((s) => s.slot === slot)) {
+      const slotMeta = BOT_EMOJI_SLOTS.find((s) => s.slot === slot);
+      if (!slotMeta) {
         res.status(400).json({ ok: false, error: 'Unknown emoji slot.' });
         return;
       }
       const rawEmojiId = typeof req.body?.emoji_id === 'string' ? req.body.emoji_id.trim() : '';
-      const fallback = typeof req.body?.fallback === 'string' ? req.body.fallback.trim() : '✨';
-      if (!rawEmojiId) {
+      const rawFallback = typeof req.body?.fallback === 'string' ? req.body.fallback.trim() : '';
+      const forceManual = Boolean(req.body?.force_manual);
+      const shouldClear = Boolean(req.body?.clear);
+      const fallback = rawFallback || slotMeta.defaultFallback;
+
+      if (shouldClear || (!rawEmojiId && (!rawFallback || rawFallback === slotMeta.defaultFallback))) {
         deleteBotCustomEmoji(slot);
-        res.json({ ok: true, emojis: getBotCustomEmojis(), lastEmojiError: getTelegramBotStatus().lastEmojiError });
+        res.json({
+          ok: true,
+          cleared: true,
+          emojis: getBotCustomEmojis(),
+          lastEmojiError: getTelegramBotStatus().lastEmojiError,
+        });
         return;
       }
+
+      // Manual normal emoji override without a Telegram Premium ID
+      if (!rawEmojiId) {
+        setBotCustomEmoji(slot, '', fallback);
+        res.json({
+          ok: true,
+          manualFallbackSaved: true,
+          verifiedEmoji: fallback,
+          lastEmojiError: getTelegramBotStatus().lastEmojiError,
+          emojis: getBotCustomEmojis(),
+        });
+        return;
+      }
+
       const cleanId = extractCustomEmojiId(rawEmojiId);
       if (!cleanId) {
         res.status(400).json({
@@ -1464,21 +1493,37 @@ async function createServer() {
         });
         return;
       }
-      const verified = await verifyTelegramCustomEmoji(cleanId);
-      if (!verified.valid) {
-        res.status(400).json({
-          ok: false,
-          error: verified.error || 'Telegram could not find this custom_emoji_id.',
-        });
-        return;
+
+      let verifiedEmoji: string | null = null;
+      let setName: string | null = null;
+      let verified = false;
+
+      if (!forceManual) {
+        const check = await verifyTelegramCustomEmoji(cleanId);
+        if (!check.valid) {
+          res.status(400).json({
+            ok: false,
+            canForceSave: true,
+            cleanId,
+            error: check.error || 'Telegram could not find this custom_emoji_id. You can still Force Save Manual ID if you copied it manually.',
+          });
+          return;
+        }
+        verified = true;
+        verifiedEmoji = check.emoji ?? null;
+        setName = check.setName ?? null;
       }
-      const resolvedFallback = verified.emoji || fallback || '✨';
+
+      const resolvedFallback = rawFallback && rawFallback !== slotMeta.defaultFallback
+        ? rawFallback
+        : (verifiedEmoji || fallback || '✨');
       setBotCustomEmoji(slot, cleanId, resolvedFallback);
       res.json({
         ok: true,
         cleanId,
-        verifiedEmoji: verified.emoji ?? null,
-        setName: verified.setName ?? null,
+        verified,
+        verifiedEmoji: resolvedFallback,
+        setName,
         lastEmojiError: getTelegramBotStatus().lastEmojiError,
         emojis: getBotCustomEmojis(),
       });
@@ -1517,6 +1562,53 @@ async function createServer() {
   app.post('/api/admin/custom-emojis/reset', requireAdminAuth, (_req, res) => {
     resetBotCustomEmojis();
     res.json({ ok: true, emojis: getBotCustomEmojis(), lastEmojiError: null });
+  });
+
+  // A-to-Z Bot Message Templates Admin Routes
+  app.get('/api/admin/bot-messages', requireAdminAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      ownerTelegramId: getBotOwnerId() || '',
+      templates: getBotMessageTemplateCatalog(),
+      emojiSlots: BOT_EMOJI_SLOTS,
+    });
+  });
+
+  app.put('/api/admin/bot-messages/:key', requireAdminAuth, (req, res) => {
+    try {
+      const { key } = req.params;
+      const textEn = typeof req.body?.text_en === 'string' ? req.body.text_en : '';
+      const textBn = typeof req.body?.text_bn === 'string' ? req.body.text_bn : '';
+      const template = setBotMessageTemplate(key, textEn, textBn);
+      res.json({ ok: true, template, templates: getBotMessageTemplateCatalog() });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/bot-messages/reset', requireAdminAuth, (req, res) => {
+    try {
+      const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+      if (key) {
+        resetBotMessageTemplate(key);
+      } else {
+        resetAllBotMessageTemplates();
+      }
+      res.json({ ok: true, templates: getBotMessageTemplateCatalog() });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/admin/bot-messages/:key/test', requireAdminAuth, async (req, res) => {
+    try {
+      const { key } = req.params;
+      const lang = req.body?.lang === 'bn' ? 'bn' : 'en';
+      const result = await testBotMessageTemplateInTelegram(key, lang);
+      res.json(result);
+    } catch (err) {
+      handleApiError(res, err);
+    }
   });
 
   // Admin Channel Auto Signal Routes

@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Lock, Radio, RefreshCw, Search, Send, Settings, ShieldAlert, Trash2, UserCheck } from 'lucide-react';
-import { api, getAdminToken, setAdminToken } from '../api';
+import { Lock, MessageSquare, Radio, RefreshCw, RotateCcw, Search, Send, Settings, ShieldAlert, Trash2, UserCheck } from 'lucide-react';
+import { api, ApiError, getAdminToken, setAdminToken } from '../api';
 import type { TranslationDict } from '../i18n';
-import type { AdminUserItem, MembershipPlan, PaymentRecord, ScannerConfigFull, SignalChannelItem } from '../types';
+import type {
+  AdminUserItem,
+  BotEmojiSlotMeta,
+  BotMessageCategory,
+  BotMessageTemplateItem,
+  MembershipPlan,
+  PaymentRecord,
+  ScannerConfigFull,
+  SignalChannelItem,
+} from '../types';
 
 interface Props {
   t: TranslationDict;
@@ -15,7 +24,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [activeSubTab, setActiveSubTab] = useState<'USERS' | 'CHANNELS' | 'PAYMENTS' | 'CONFIG' | 'EMOJIS'>('USERS');
+  const [activeSubTab, setActiveSubTab] = useState<'USERS' | 'CHANNELS' | 'PAYMENTS' | 'CONFIG' | 'EMOJIS' | 'MESSAGES'>('USERS');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [users, setUsers] = useState<AdminUserItem[]>([]);
@@ -25,14 +34,28 @@ export function AdminView({ t, onMembershipChanged }: Props) {
   const [channelBusyId, setChannelBusyId] = useState<string | null>(null);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [scannerCfg, setScannerCfg] = useState<ScannerConfigFull | null>(null);
+
+  // Emojis A-Z state
   const [emojiOwnerId, setEmojiOwnerId] = useState('');
-  const [emojiSlots, setEmojiSlots] = useState<Array<{ slot: string; label: string; defaultFallback: string }>>([]);
+  const [emojiSlots, setEmojiSlots] = useState<BotEmojiSlotMeta[]>([]);
   const [customEmojis, setCustomEmojis] = useState<Record<string, { slot: string; emoji_id: string; fallback: string }>>({});
-  const [emojiDrafts, setEmojiDrafts] = useState<Record<string, string>>({});
+  const [emojiDrafts, setEmojiDrafts] = useState<Record<string, { emojiId: string; fallback: string }>>({});
+  const [emojiForceSlot, setEmojiForceSlot] = useState<string | null>(null);
+  const [emojiSearch, setEmojiSearch] = useState('');
   const [emojiPackUrl, setEmojiPackUrl] = useState('');
   const [emojiNotice, setEmojiNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [lastEmojiError, setLastEmojiError] = useState<string | null>(null);
   const [emojiBusy, setEmojiBusy] = useState<string | null>(null);
+
+  // Bot Messages A-Z state
+  const [messageTemplates, setMessageTemplates] = useState<BotMessageTemplateItem[]>([]);
+  const [messageDrafts, setMessageDrafts] = useState<Record<string, { text_en: string; text_bn: string }>>({});
+  const [messageCategory, setMessageCategory] = useState<'ALL' | BotMessageCategory>('ALL');
+  const [messageSearch, setMessageSearch] = useState('');
+  const [messageBusyKey, setMessageBusyKey] = useState<string | null>(null);
+  const [messageNotice, setMessageNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [activeMsgField, setActiveMsgField] = useState<Record<string, 'text_en' | 'text_bn'>>({});
+
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -42,16 +65,39 @@ export function AdminView({ t, onMembershipChanged }: Props) {
     });
   }, []);
 
+  const syncEmojiDrafts = useCallback(
+    (slots: BotEmojiSlotMeta[], map: Record<string, { slot: string; emoji_id: string; fallback: string }>) => {
+      const drafts: Record<string, { emojiId: string; fallback: string }> = {};
+      for (const s of slots) {
+        drafts[s.slot] = {
+          emojiId: map[s.slot]?.emoji_id || '',
+          fallback: map[s.slot]?.fallback || s.defaultFallback,
+        };
+      }
+      setEmojiDrafts(drafts);
+    },
+    [],
+  );
+
+  const syncMessageDrafts = useCallback((items: BotMessageTemplateItem[]) => {
+    const drafts: Record<string, { text_en: string; text_bn: string }> = {};
+    for (const item of items) {
+      drafts[item.key] = { text_en: item.text_en, text_bn: item.text_bn };
+    }
+    setMessageDrafts(drafts);
+  }, []);
+
   const loadAdminData = useCallback(async () => {
     if (!getAdminToken()) return;
     setLoading(true);
     try {
-      const [uRes, chRes, pRes, cRes, eRes] = await Promise.all([
+      const [uRes, chRes, pRes, cRes, eRes, mRes] = await Promise.all([
         api.adminSearchUsers(searchQuery, statusFilter),
         api.adminGetChannels(),
         api.adminGetPayments(),
         api.adminGetConfig(),
         api.adminGetCustomEmojis(),
+        api.adminGetBotMessages(),
       ]);
       setUsers(uRes.users);
       setChannels(chRes.channels);
@@ -62,17 +108,15 @@ export function AdminView({ t, onMembershipChanged }: Props) {
       setLastEmojiError(eRes.lastEmojiError ?? null);
       setEmojiSlots(eRes.slots);
       setCustomEmojis(eRes.emojis);
-      const drafts: Record<string, string> = {};
-      for (const s of eRes.slots) {
-        drafts[s.slot] = eRes.emojis[s.slot]?.emoji_id || '';
-      }
-      setEmojiDrafts(drafts);
+      syncEmojiDrafts(eRes.slots, eRes.emojis);
+      setMessageTemplates(mRes.templates);
+      syncMessageDrafts(mRes.templates);
     } catch (err) {
       setActionMsg(err instanceof Error ? err.message : 'Failed to load admin records.');
     } finally {
       setLoading(false);
     }
-  }, [searchQuery, statusFilter]);
+  }, [searchQuery, statusFilter, syncEmojiDrafts, syncMessageDrafts]);
 
   useEffect(() => {
     if (adminReady) {
@@ -230,18 +274,19 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 { id: 'CHANNELS', label: `Channels (${channels.filter((c) => c.is_admin && c.enabled).length}/${channels.length})` },
                 { id: 'PAYMENTS', label: `Payments (${payments.filter((p) => p.status === 'PENDING_VERIFICATION').length})` },
                 { id: 'CONFIG', label: 'Quality Rules' },
-                { id: 'EMOJIS', label: `Premium Emojis (${Object.keys(customEmojis).length})` },
+                { id: 'EMOJIS', label: `Emojis A-Z (${Object.keys(customEmojis).length}/${emojiSlots.length || 32})` },
+                { id: 'MESSAGES', label: `Messages A-Z (${messageTemplates.filter((m) => m.isCustomized).length}/${messageTemplates.length || 33})` },
               ] as const
-            ).map((t) => (
+            ).map((tab) => (
               <button
-                key={t.id}
+                key={tab.id}
                 type="button"
-                onClick={() => setActiveSubTab(t.id)}
+                onClick={() => setActiveSubTab(tab.id)}
                 className={`min-h-[38px] px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 ${
-                  activeSubTab === t.id ? 'bg-cyan-500 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
+                  activeSubTab === tab.id ? 'bg-cyan-500 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
                 }`}
               >
-                {t.label}
+                {tab.label}
               </button>
             ))}
           </div>
@@ -850,14 +895,14 @@ export function AdminView({ t, onMembershipChanged }: Props) {
           </form>
         </section>
       )}
-      {/* EMOJIS TAB */}
+      {/* EMOJIS A-Z STUDIO TAB */}
       {activeSubTab === 'EMOJIS' && (
         <section className="rounded-2xl border border-slate-800/80 bg-[#0B1221] p-5 sm:p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-100">Telegram Premium Custom Emojis</h2>
+              <h2 className="text-base font-semibold text-slate-100">Manual &amp; Telegram Premium Emojis (A–Z)</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Set Bot Owner TG ID, then send Premium Emojis or a <code className="text-slate-200">t.me/addemoji/PackName</code> link in Telegram or paste below.
+                Edit any normal emoji manually or attach a Telegram Premium <code className="text-slate-200">custom_emoji_id</code> across all {emojiSlots.length} bot &amp; button slots.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -892,10 +937,9 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                   void api.adminResetCustomEmojis().then((res) => {
                     setCustomEmojis(res.emojis);
                     setLastEmojiError(null);
-                    const cleared: Record<string, string> = {};
-                    for (const s of emojiSlots) cleared[s.slot] = '';
-                    setEmojiDrafts(cleared);
-                    setEmojiNotice({ kind: 'ok', text: 'Reset all custom emoji slots to default Unicode emojis.' });
+                    setEmojiForceSlot(null);
+                    syncEmojiDrafts(emojiSlots, res.emojis);
+                    setEmojiNotice({ kind: 'ok', text: 'Reset all A–Z emoji slots to defaults.' });
                   });
                 }}
                 className="min-h-[40px] px-3.5 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 text-xs font-medium whitespace-nowrap"
@@ -919,18 +963,18 @@ export function AdminView({ t, onMembershipChanged }: Props) {
 
           {lastEmojiError && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-              <div className="font-semibold mb-0.5">Telegram Custom Emoji Warning</div>
+              <div className="font-semibold mb-0.5">Telegram Custom Emoji Note</div>
               <div>{lastEmojiError}</div>
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="text"
                 value={emojiOwnerId}
                 onChange={(e) => setEmojiOwnerId(e.target.value)}
-                placeholder="Bot Owner Telegram ID (e.g. 6123456789)"
+                placeholder="Bot Owner TG ID (e.g. 6123456789)"
                 className="flex-1 min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-sm text-slate-100 font-mono"
               />
               <button
@@ -951,7 +995,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 }}
                 className="min-h-[44px] px-4 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs whitespace-nowrap"
               >
-                Save Owner TG ID
+                Save Owner ID
               </button>
             </div>
 
@@ -974,11 +1018,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                     .then((res) => {
                       setCustomEmojis(res.emojis);
                       setLastEmojiError(res.lastEmojiError ?? null);
-                      const drafts: Record<string, string> = {};
-                      for (const s of emojiSlots) {
-                        drafts[s.slot] = res.emojis[s.slot]?.emoji_id || '';
-                      }
-                      setEmojiDrafts(drafts);
+                      syncEmojiDrafts(emojiSlots, res.emojis);
                       setEmojiNotice({
                         kind: 'ok',
                         text: `Imported ${res.imported} custom emojis from "${res.packName}"!`,
@@ -994,76 +1034,486 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 {emojiBusy === 'PACK' ? 'Importing...' : 'Import Pack'}
               </button>
             </div>
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={emojiSearch}
+                onChange={(e) => setEmojiSearch(e.target.value)}
+                placeholder="Search emoji slot (e.g. win, brand, news)..."
+                className="w-full min-h-[44px] pl-9 pr-3 rounded-lg bg-[#05080F] border border-slate-800 text-sm text-slate-100"
+              />
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {emojiSlots.map((slotMeta) => {
-              const val = emojiDrafts[slotMeta.slot] ?? '';
-              const saved = customEmojis[slotMeta.slot];
-              const active = Boolean(saved);
-              const isSaving = emojiBusy === slotMeta.slot;
-              return (
-                <div
-                  key={slotMeta.slot}
-                  className="p-3 rounded-xl bg-[#05080F] border border-slate-800/80 flex flex-col gap-2"
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {emojiSlots
+              .filter((s) => {
+                const q = emojiSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  s.slot.toLowerCase().includes(q) ||
+                  s.label.toLowerCase().includes(q) ||
+                  (s.usedIn || '').toLowerCase().includes(q)
+                );
+              })
+              .map((slotMeta) => {
+                const draft = emojiDrafts[slotMeta.slot] ?? { emojiId: '', fallback: slotMeta.defaultFallback };
+                const saved = customEmojis[slotMeta.slot];
+                const hasPremiumId = Boolean(saved && /^\d{10,25}$/.test(saved.emoji_id));
+                const hasCustomFallback = Boolean(saved && saved.fallback !== slotMeta.defaultFallback);
+                const isSaving = emojiBusy === slotMeta.slot;
+                const needsForceConfirm = emojiForceSlot === slotMeta.slot;
+
+                const saveSlot = (forceManual: boolean, clearAll = false) => {
+                  setEmojiBusy(slotMeta.slot);
+                  setEmojiNotice(null);
+                  setEmojiForceSlot(null);
+                  void api
+                    .adminUpdateCustomEmoji(
+                      slotMeta.slot,
+                      clearAll ? '' : draft.emojiId,
+                      clearAll ? slotMeta.defaultFallback : draft.fallback,
+                      { force_manual: forceManual, clear: clearAll },
+                    )
+                    .then((res) => {
+                      setCustomEmojis(res.emojis);
+                      setLastEmojiError(res.lastEmojiError ?? null);
+                      syncEmojiDrafts(emojiSlots, res.emojis);
+                      if (res.cleared) {
+                        setEmojiNotice({ kind: 'ok', text: `Reset "${slotMeta.slot}" back to default (${slotMeta.defaultFallback}).` });
+                      } else if (res.manualFallbackSaved) {
+                        setEmojiNotice({
+                          kind: 'ok',
+                          text: `Saved manual emoji "${draft.fallback}" for "${slotMeta.slot}"!`,
+                        });
+                      } else {
+                        setEmojiNotice({
+                          kind: 'ok',
+                          text: res.verified
+                            ? `Verified & saved Premium Emoji for "${slotMeta.slot}" (${res.verifiedEmoji || draft.fallback}${res.setName ? ` · ${res.setName}` : ''}).`
+                            : `Manually saved Premium Emoji ID ${res.cleanId} (${res.verifiedEmoji || draft.fallback}) for "${slotMeta.slot}".`,
+                        });
+                      }
+                    })
+                    .catch((err) => {
+                      if (err instanceof ApiError && err.canForceSave) {
+                        setEmojiForceSlot(slotMeta.slot);
+                      }
+                      setEmojiNotice({
+                        kind: 'err',
+                        text: err instanceof Error ? err.message : 'Unable to save emoji.',
+                      });
+                    })
+                    .finally(() => setEmojiBusy(null));
+                };
+
+                return (
+                  <div
+                    key={slotMeta.slot}
+                    className="p-3.5 rounded-xl bg-[#05080F] border border-slate-800/80 flex flex-col gap-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-medium text-slate-100">
+                          <span className="mr-1.5">{draft.fallback || slotMeta.defaultFallback}</span>
+                          {slotMeta.label}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          <span className="font-mono text-slate-400">{`{e:${slotMeta.slot}}`}</span>
+                          {slotMeta.usedIn ? ` · ${slotMeta.usedIn}` : ''}
+                        </div>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 whitespace-nowrap shrink-0">
+                        {hasPremiumId ? (
+                          <span className="text-emerald-300">Premium ID</span>
+                        ) : hasCustomFallback ? (
+                          <span className="text-cyan-300">Manual Emoji</span>
+                        ) : (
+                          <span>Default</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[10px] text-slate-400">Manual Emoji</span>
+                        <input
+                          type="text"
+                          aria-label={`${slotMeta.label} manual emoji`}
+                          value={draft.fallback}
+                          onChange={(e) =>
+                            setEmojiDrafts({
+                              ...emojiDrafts,
+                              [slotMeta.slot]: { ...draft, fallback: e.target.value },
+                            })
+                          }
+                          placeholder={slotMeta.defaultFallback}
+                          className="w-16 min-h-[40px] px-2 text-center rounded-lg bg-[#0B1221] border border-slate-800 text-base text-slate-100"
+                        />
+                      </label>
+
+                      <label className="flex-1 min-w-[160px] flex flex-col gap-1">
+                        <span className="text-[10px] text-slate-400">Telegram Premium custom_emoji_id (optional)</span>
+                        <input
+                          type="text"
+                          aria-label={`${slotMeta.label} premium emoji ID`}
+                          value={draft.emojiId}
+                          onChange={(e) =>
+                            setEmojiDrafts({
+                              ...emojiDrafts,
+                              [slotMeta.slot]: { ...draft, emojiId: e.target.value },
+                            })
+                          }
+                          placeholder="17–19 digit ID or <tg-emoji> tag"
+                          className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100"
+                        />
+                      </label>
+
+                      <div className="flex items-end gap-1.5 self-end">
+                        <button
+                          type="button"
+                          disabled={isSaving}
+                          onClick={() => saveSlot(false, false)}
+                          className="min-h-[40px] px-3.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                        >
+                          {isSaving ? 'Saving...' : 'Save'}
+                        </button>
+                        {saved && (
+                          <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => saveSlot(false, true)}
+                            title="Reset slot to default"
+                            className="min-h-[40px] px-2.5 rounded-lg border border-slate-700 text-slate-400 hover:text-slate-100 text-xs whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {slotMeta.matchFallbacks && slotMeta.matchFallbacks.length > 0 && (
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                        <span>Quick pick:</span>
+                        {slotMeta.matchFallbacks.map((em) => (
+                          <button
+                            key={em}
+                            type="button"
+                            onClick={() =>
+                              setEmojiDrafts({
+                                ...emojiDrafts,
+                                [slotMeta.slot]: { ...draft, fallback: em },
+                              })
+                            }
+                            className={`px-2 py-1 rounded-md border text-xs transition-colors ${
+                              draft.fallback === em
+                                ? 'border-cyan-500/50 bg-cyan-500/15 text-slate-100'
+                                : 'border-slate-800 bg-[#0B1221] hover:border-slate-700'
+                            }`}
+                          >
+                            {em}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {needsForceConfirm && (
+                      <div className="flex items-center justify-between gap-2 pt-1 text-xs text-amber-200">
+                        <span>Telegram lookup rejected this ID. Force save manually anyway?</span>
+                        <button
+                          type="button"
+                          onClick={() => saveSlot(true, false)}
+                          className="min-h-[34px] px-3 rounded-lg bg-amber-500 text-slate-950 font-semibold text-xs whitespace-nowrap shrink-0"
+                        >
+                          Force Save Manual ID
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+        </section>
+      )}
+
+      {/* BOT MESSAGES A-Z EDITOR TAB */}
+      {activeSubTab === 'MESSAGES' && (
+        <section className="rounded-2xl border border-slate-800/80 bg-[#0B1221] p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-cyan-400" />
+                <h2 className="text-base font-semibold text-slate-100">Bot Messages &amp; Text Studio (A–Z)</h2>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Customize every welcome text, button label, signal card, WIN/LOSS banner, news/AI message, and developer signature across English &amp; Bangla.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={messageBusyKey === 'RESET_ALL'}
+              onClick={() => {
+                setMessageBusyKey('RESET_ALL');
+                setMessageNotice(null);
+                void api
+                  .adminResetBotMessages()
+                  .then((res) => {
+                    setMessageTemplates(res.templates);
+                    syncMessageDrafts(res.templates);
+                    setMessageNotice({ kind: 'ok', text: 'All A–Z bot message templates restored to factory defaults.' });
+                  })
+                  .catch((err) =>
+                    setMessageNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Reset failed.' }),
+                  )
+                  .finally(() => setMessageBusyKey(null));
+              }}
+              className="min-h-[40px] px-3.5 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 text-xs font-medium whitespace-nowrap self-start shrink-0 disabled:opacity-50"
+            >
+              {messageBusyKey === 'RESET_ALL' ? 'Resetting...' : 'Reset All Messages'}
+            </button>
+          </div>
+
+          {messageNotice && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                messageNotice.kind === 'ok'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                  : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+              }`}
+            >
+              {messageNotice.text}
+            </div>
+          )}
+
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#05080F] border border-slate-800">
+              {(
+                [
+                  { id: 'ALL', label: 'All (A–Z)' },
+                  { id: 'BRAND', label: 'Brand & Menu' },
+                  { id: 'BUTTONS', label: 'Buttons' },
+                  { id: 'SIGNALS', label: 'Signals & Channels' },
+                  { id: 'RESULTS', label: 'Win / Loss' },
+                  { id: 'TOOLS', label: 'News & AI' },
+                  { id: 'PLANS', label: 'Plans & Quota' },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setMessageCategory(cat.id)}
+                  className={`min-h-[36px] px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 ${
+                    messageCategory === cat.id
+                      ? 'bg-cyan-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs font-medium text-slate-200">{slotMeta.label}</div>
-                    <div
-                      className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
-                        active
-                          ? 'text-emerald-300 border-emerald-500/35 bg-emerald-500/10'
-                          : 'text-slate-400 border-slate-700 bg-slate-900'
-                      }`}
-                    >
-                      {slotMeta.slot} · {active ? 'PREMIUM' : 'DEFAULT'}
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full lg:w-80">
+              <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={messageSearch}
+                onChange={(e) => setMessageSearch(e.target.value)}
+                placeholder="Search any bot message or button..."
+                className="w-full min-h-[42px] pl-9 pr-3 rounded-lg bg-[#05080F] border border-slate-800 text-sm text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            {messageTemplates
+              .filter((tpl) => {
+                if (messageCategory !== 'ALL' && tpl.category !== messageCategory) return false;
+                const q = messageSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  tpl.label.toLowerCase().includes(q) ||
+                  tpl.key.toLowerCase().includes(q) ||
+                  tpl.description.toLowerCase().includes(q) ||
+                  tpl.text_en.toLowerCase().includes(q) ||
+                  tpl.text_bn.toLowerCase().includes(q)
+                );
+              })
+              .map((tpl) => {
+                const draft = messageDrafts[tpl.key] ?? { text_en: tpl.text_en, text_bn: tpl.text_bn };
+                const isDirty = draft.text_en !== tpl.text_en || draft.text_bn !== tpl.text_bn;
+                const isBusy = messageBusyKey === tpl.key || messageBusyKey === `TEST:${tpl.key}`;
+                const targetField = activeMsgField[tpl.key] || 'text_en';
+
+                const insertToken = (token: string) => {
+                  const current = draft[targetField] || '';
+                  setMessageDrafts((prev) => ({
+                    ...prev,
+                    [tpl.key]: {
+                      ...draft,
+                      [targetField]: current ? `${current} ${token}` : token,
+                    },
+                  }));
+                };
+
+                const rowsCount = tpl.category === 'BUTTONS' ? 2 : Math.min(8, Math.max(3, tpl.defaultEn.split('\n').length + 1));
+
+                return (
+                  <div
+                    key={tpl.key}
+                    className="p-4 rounded-xl bg-[#05080F] border border-slate-800/80 space-y-3"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold text-slate-100">{tpl.label}</div>
+                        <div className="text-xs text-slate-400 mt-0.5">
+                          <span className="font-mono text-slate-500">{tpl.key}</span>
+                          <span aria-hidden="true"> · </span>
+                          <span>{tpl.category}</span>
+                          {tpl.isCustomized && (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="text-emerald-400 font-medium">Edited</span>
+                            </>
+                          )}
+                          {isDirty && (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              <span className="text-amber-300 font-medium">Unsaved changes</span>
+                            </>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1">{tpl.description}</p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setMessageBusyKey(`TEST:${tpl.key}`);
+                            setMessageNotice(null);
+                            void api
+                              .adminTestBotMessage(tpl.key, targetField === 'text_bn' ? 'bn' : 'en')
+                              .then((res) => {
+                                if (res.ok) {
+                                  setMessageNotice({ kind: 'ok', text: res.message || `Sent preview for "${tpl.label}"!` });
+                                } else {
+                                  setMessageNotice({ kind: 'err', text: res.error || 'Preview send failed.' });
+                                }
+                              })
+                              .catch((err) =>
+                                setMessageNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Preview failed.' }),
+                              )
+                              .finally(() => setMessageBusyKey(null));
+                          }}
+                          className="min-h-[38px] px-3 rounded-lg bg-blue-600/15 border border-blue-500/35 text-blue-300 hover:bg-blue-600/25 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>Test TG ({targetField === 'text_bn' ? 'BN' : 'EN'})</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setMessageBusyKey(tpl.key);
+                            setMessageNotice(null);
+                            void api
+                              .adminUpdateBotMessage(tpl.key, draft.text_en, draft.text_bn)
+                              .then((res) => {
+                                setMessageTemplates(res.templates);
+                                syncMessageDrafts(res.templates);
+                                setMessageNotice({ kind: 'ok', text: `Saved "${tpl.label}" across Telegram Bot!` });
+                              })
+                              .catch((err) =>
+                                setMessageNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Save failed.' }),
+                              )
+                              .finally(() => setMessageBusyKey(null));
+                          }}
+                          className="min-h-[38px] px-4 rounded-lg bg-emerald-500 text-slate-950 hover:bg-emerald-400 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                        >
+                          {messageBusyKey === tpl.key ? 'Saving...' : 'Save Message'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setMessageBusyKey(tpl.key);
+                            setMessageNotice(null);
+                            void api
+                              .adminResetBotMessages(tpl.key)
+                              .then((res) => {
+                                setMessageTemplates(res.templates);
+                                syncMessageDrafts(res.templates);
+                                setMessageNotice({ kind: 'ok', text: `Restored "${tpl.label}" to default.` });
+                              })
+                              .catch((err) =>
+                                setMessageNotice({ kind: 'err', text: err instanceof Error ? err.message : 'Reset failed.' }),
+                              )
+                              .finally(() => setMessageBusyKey(null));
+                          }}
+                          title="Restore default text"
+                          className="min-h-[38px] px-2.5 rounded-lg border border-slate-700 text-slate-300 hover:text-white text-xs whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {tpl.placeholders.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-slate-500">Insert into {targetField === 'text_bn' ? 'BN' : 'EN'}:</span>
+                        {tpl.placeholders.map((ph) => (
+                          <button
+                            key={ph}
+                            type="button"
+                            onClick={() => insertToken(ph)}
+                            className="px-2 py-0.5 rounded bg-[#0B1221] border border-slate-800 hover:border-cyan-500/50 text-cyan-300 font-mono text-[11px]"
+                          >
+                            {ph}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-slate-400 block">English Text (EN)</span>
+                        <textarea
+                          rows={rowsCount}
+                          value={draft.text_en}
+                          onFocus={() => setActiveMsgField((prev) => ({ ...prev, [tpl.key]: 'text_en' }))}
+                          onChange={(e) =>
+                            setMessageDrafts((prev) => ({
+                              ...prev,
+                              [tpl.key]: { ...draft, text_en: e.target.value },
+                            }))
+                          }
+                          className="w-full p-3 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100 leading-relaxed focus:outline-none focus:border-cyan-500"
+                        />
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-slate-400 block">Bangla Text (BN)</span>
+                        <textarea
+                          rows={rowsCount}
+                          value={draft.text_bn}
+                          onFocus={() => setActiveMsgField((prev) => ({ ...prev, [tpl.key]: 'text_bn' }))}
+                          onChange={(e) =>
+                            setMessageDrafts((prev) => ({
+                              ...prev,
+                              [tpl.key]: { ...draft, text_bn: e.target.value },
+                            }))
+                          }
+                          className="w-full p-3 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100 leading-relaxed focus:outline-none focus:border-cyan-500"
+                        />
+                      </label>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={val}
-                      onChange={(e) => setEmojiDrafts({ ...emojiDrafts, [slotMeta.slot]: e.target.value })}
-                      placeholder="17–19 digit custom_emoji_id"
-                      className="flex-1 min-w-0 min-h-[40px] px-3 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      disabled={isSaving}
-                      onClick={() => {
-                        setEmojiBusy(slotMeta.slot);
-                        setEmojiNotice(null);
-                        void api
-                          .adminUpdateCustomEmoji(slotMeta.slot, val, slotMeta.defaultFallback)
-                          .then((res) => {
-                            setCustomEmojis(res.emojis);
-                            setLastEmojiError(res.lastEmojiError ?? null);
-                            if (res.cleanId) {
-                              setEmojiDrafts((prev) => ({ ...prev, [slotMeta.slot]: res.cleanId! }));
-                            }
-                            setEmojiNotice({
-                              kind: 'ok',
-                              text: res.cleanId
-                                ? `Verified & saved "${slotMeta.slot}" (${res.verifiedEmoji || slotMeta.defaultFallback}${res.setName ? ` · ${res.setName}` : ''}).`
-                                : `Cleared custom emoji for "${slotMeta.slot}".`,
-                            });
-                          })
-                          .catch((err) =>
-                            setEmojiNotice({
-                              kind: 'err',
-                              text: err instanceof Error ? err.message : 'Invalid custom_emoji_id.',
-                            }),
-                          )
-                          .finally(() => setEmojiBusy(null));
-                      }}
-                      className="min-h-[40px] px-3.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium whitespace-nowrap disabled:opacity-50"
-                    >
-                      {isSaving ? 'Checking...' : 'Save'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         </section>
       )}
