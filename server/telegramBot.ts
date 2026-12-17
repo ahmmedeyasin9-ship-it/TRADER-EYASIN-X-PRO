@@ -301,14 +301,14 @@ function findButtonFallbackByEmojiId(emojiId: string): string | null {
       return entry.fallback || slotMeta?.defaultFallback || null;
     }
   }
-  return null;
+  return '✨';
 }
 
 function restoreButtonFallbackText(rec: Record<string, unknown>, emojiId: string): void {
   const fb = findButtonFallbackByEmojiId(emojiId);
   if (!fb || typeof rec.text !== 'string') return;
   const trimmed = rec.text.trim();
-  if (!trimmed.startsWith(fb)) {
+  if (!trimmed.startsWith(fb) && !/^\p{Extended_Pictographic}/u.test(trimmed)) {
     rec.text = `${fb} ${trimmed}`;
   }
 }
@@ -382,6 +382,30 @@ function ce(slot: string, defaultFallback: string, emojiMap?: Record<string, Bot
   return escapeHtml(resolvedFallback);
 }
 
+// Parse inline custom emoji tokens & bare 16-22 digit IDs pasted directly into edited text templates
+function resolveInlineCustomEmojis(text: string): string {
+  let out = text
+    .replace(/\{(?:emoji|id):(\d{10,25})(?:\|([^}\n]{1,12}))?\}/gi, (_m, id: string, fb?: string) => {
+      const safeFb = escapeHtml((fb || '').trim() || '✨');
+      return `<tg-emoji emoji-id="${id}">${safeFb}</tg-emoji>`;
+    })
+    .replace(/\{(\d{16,22})\}/g, (_m, id: string) => {
+      return `<tg-emoji emoji-id="${id}">✨</tg-emoji>`;
+    });
+
+  // Replace bare 16-22 digit custom emoji IDs only inside plain text (never inside HTML tags, <tg-emoji>, or <code>)
+  const protectedSegs = /(<tg-emoji\b[^>]*>[\s\S]*?<\/tg-emoji>|<code\b[^>]*>[\s\S]*?<\/code>|<[^>]+>)/gi;
+  out = out
+    .split(protectedSegs)
+    .map((segment, idx) => {
+      if (idx % 2 === 1) return segment;
+      return segment.replace(/\b(\d{16,22})\b/g, (id) => `<tg-emoji emoji-id="${id}">✨</tg-emoji>`);
+    })
+    .join('');
+
+  return out;
+}
+
 // Build an inline button with icon_custom_emoji_id when configured + manual/default fallback emoji prefix when not
 function makeBtn(
   slot: string,
@@ -402,9 +426,148 @@ function makeBtn(
       ...(style ? { style } : {}),
     };
   }
+  const hasLeadingPictograph = /^\p{Extended_Pictographic}/u.test(cleanLabel.trim());
   return {
-    text: resolvedFallback ? `${resolvedFallback} ${cleanLabel}` : cleanLabel,
+    text: resolvedFallback && !hasLeadingPictograph ? `${resolvedFallback} ${cleanLabel}` : cleanLabel,
     callback_data: callbackData,
+    ...(style ? { style } : {}),
+  };
+}
+
+function makeWebAppBtn(
+  slot: string,
+  cleanLabel: string,
+  fallbackEmoji: string,
+  webAppUrl: string,
+  style?: TgButtonStyle,
+  emojiMap?: Record<string, BotCustomEmojiRow>,
+): TgInlineBtn {
+  const map = emojiMap ?? getEmojiMap();
+  const entry = map[slot];
+  const resolvedFallback = (entry?.fallback || '').trim() || fallbackEmoji;
+  if (entry && /^\d{10,25}$/.test(entry.emoji_id)) {
+    return {
+      text: cleanLabel,
+      web_app: { url: webAppUrl },
+      icon_custom_emoji_id: entry.emoji_id,
+      ...(style ? { style } : {}),
+    };
+  }
+  const hasLeadingPictograph = /^\p{Extended_Pictographic}/u.test(cleanLabel.trim());
+  return {
+    text: resolvedFallback && !hasLeadingPictograph ? `${resolvedFallback} ${cleanLabel}` : cleanLabel,
+    web_app: { url: webAppUrl },
+    ...(style ? { style } : {}),
+  };
+}
+
+function resolveButtonTemplate(
+  key: string,
+  lang: 'en' | 'bn',
+  defaultSlot: string,
+  defaultFallback: string,
+  emojiMap?: Record<string, BotCustomEmojiRow>,
+): { text: string; customEmojiId?: string; fallback: string } {
+  const map = emojiMap ?? getEmojiMap();
+  let raw = getRawTemplateText(key, lang) || key;
+
+  let overrideId: string | undefined;
+  let overrideFb: string | undefined;
+
+  // Check <tg-emoji emoji-id="...">fallback</tg-emoji>
+  raw = raw.replace(/<tg-emoji\b[^>]*emoji-id=["']?(\d{10,25})["']?[^>]*>([\s\S]*?)<\/tg-emoji>/gi, (_m, id: string, fb: string) => {
+    if (!overrideId) {
+      overrideId = id;
+      overrideFb = fb.trim() || undefined;
+    }
+    return '';
+  });
+
+  // Check {emoji:ID|fallback} or {id:ID|fallback}
+  raw = raw.replace(/\{(?:emoji|id):(\d{10,25})(?:\|([^}]+))?\}/gi, (_m, id: string, fb?: string) => {
+    if (!overrideId) {
+      overrideId = id;
+      overrideFb = fb?.trim() || undefined;
+    }
+    return '';
+  });
+
+  // Check {16-22 digits} or bare 16-22 digit custom emoji ID in button text
+  raw = raw.replace(/\{(\d{15,22})\}/g, (_m, id: string) => {
+    if (!overrideId) overrideId = id;
+    return '';
+  });
+  raw = raw.replace(/\b(\d{15,22})\b/g, (id: string) => {
+    if (!overrideId) overrideId = id;
+    return '';
+  });
+
+  // Check {e:slotName} reference inside button template
+  let resolvedSlot = defaultSlot;
+  raw = raw.replace(/\{e:([a-z0-9_]+)\}/gi, (_m, slotName: string) => {
+    resolvedSlot = slotName.toLowerCase();
+    return '';
+  });
+
+  const cleanText = stripHtmlToPlain(raw).replace(/\s{2,}/g, ' ').trim() || key;
+  const entry = map[resolvedSlot];
+  const slotId = entry && /^\d{10,25}$/.test(entry.emoji_id) ? entry.emoji_id : undefined;
+  const customEmojiId = overrideId || slotId;
+  const fallback = overrideFb || (entry?.fallback || '').trim() || getSlotDefaultFallback(resolvedSlot, defaultFallback);
+
+  return { text: cleanText, customEmojiId, fallback };
+}
+
+function makeTemplateBtn(
+  key: string,
+  defaultSlot: string,
+  defaultFallback: string,
+  callbackData: string,
+  lang: 'en' | 'bn',
+  style?: TgButtonStyle,
+  emojiMap?: Record<string, BotCustomEmojiRow>,
+): TgInlineBtn {
+  const map = emojiMap ?? getEmojiMap();
+  const cfg = resolveButtonTemplate(key, lang, defaultSlot, defaultFallback, map);
+  if (cfg.customEmojiId) {
+    return {
+      text: cfg.text,
+      callback_data: callbackData,
+      icon_custom_emoji_id: cfg.customEmojiId,
+      ...(style ? { style } : {}),
+    };
+  }
+  const hasLeadingPictograph = /^\p{Extended_Pictographic}/u.test(cfg.text);
+  return {
+    text: cfg.fallback && !hasLeadingPictograph ? `${cfg.fallback} ${cfg.text}` : cfg.text,
+    callback_data: callbackData,
+    ...(style ? { style } : {}),
+  };
+}
+
+function makeTemplateWebAppBtn(
+  key: string,
+  defaultSlot: string,
+  defaultFallback: string,
+  webAppUrl: string,
+  lang: 'en' | 'bn',
+  style?: TgButtonStyle,
+  emojiMap?: Record<string, BotCustomEmojiRow>,
+): TgInlineBtn {
+  const map = emojiMap ?? getEmojiMap();
+  const cfg = resolveButtonTemplate(key, lang, defaultSlot, defaultFallback, map);
+  if (cfg.customEmojiId) {
+    return {
+      text: cfg.text,
+      web_app: { url: webAppUrl },
+      icon_custom_emoji_id: cfg.customEmojiId,
+      ...(style ? { style } : {}),
+    };
+  }
+  const hasLeadingPictograph = /^\p{Extended_Pictographic}/u.test(cfg.text);
+  return {
+    text: cfg.fallback && !hasLeadingPictograph ? `${cfg.fallback} ${cfg.text}` : cfg.text,
+    web_app: { url: webAppUrl },
     ...(style ? { style } : {}),
   };
 }
@@ -435,10 +598,10 @@ function renderBotTemplate(
   const mergedVars: Record<string, string | number> = { ...vars };
   if (depth < 2) {
     if (mergedVars.brand === undefined && key !== 'brand_name') {
-      mergedVars.brand = escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || 'TRADER EYASIN X PRO');
+      mergedVars.brand = escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || '𝐓𝐑𝐀𝐃𝐄𝐑 𝐄𝐘𝐀𝐒𝐈𝐍 𝐗 𝐏𝐑𝐎');
     }
     if (mergedVars.developer === undefined && key !== 'developer_line') {
-      mergedVars.developer = renderBotTemplate('developer_line', lang, { brand: mergedVars.brand || 'TRADER EYASIN X PRO' }, map, depth + 1);
+      mergedVars.developer = renderBotTemplate('developer_line', lang, { brand: mergedVars.brand || '𝐓𝐑𝐀𝐃𝐄𝐑 𝐄𝐘𝐀𝐒𝐈𝐍 𝐗 𝐏𝐑𝐎' }, map, depth + 1);
     }
   }
 
@@ -455,6 +618,9 @@ function renderBotTemplate(
     }
     return match;
   });
+
+  // Resolve inline {emoji:ID|fallback}, {id:ID}, or pasted bare 16-22 digit custom emoji IDs
+  out = resolveInlineCustomEmojis(out);
 
   return sanitizeBareAmpersands(out);
 }
@@ -792,22 +958,19 @@ async function sendTelegramPhotoPng(
 // Bottom persistent bar: ONLY Start Bot (Sky Blue) & Get Unlimited (Green), supporting custom Premium Emoji icons & edited labels
 function getBottomReplyKeyboard(lang: 'en' | 'bn' = 'en') {
   const emojiMap = getEmojiMap();
-  const startCustom = emojiMap.brand?.emoji_id;
-  const vipCustom = emojiMap.crown?.emoji_id;
-  const startFallback = (emojiMap.brand?.fallback || '').trim() || '⚡';
-  const vipFallback = (emojiMap.crown?.fallback || '').trim() || '👑';
-  const startLabel = renderBotButtonLabel('btn_start_bot', lang, {}, emojiMap) || 'Start Bot';
-  const vipLabel = renderBotButtonLabel('btn_get_unlimited', lang, {}, emojiMap) || 'Get Unlimited';
+  const startCfg = resolveButtonTemplate('btn_start_bot', lang, 'brand', '⚡', emojiMap);
+  const vipCfg = resolveButtonTemplate('btn_get_unlimited', lang, 'crown', '👑', emojiMap);
 
-  const startBtn: TgReplyBtn =
-    startCustom && /^\d{10,25}$/.test(startCustom)
-      ? { text: startLabel, style: 'primary', icon_custom_emoji_id: startCustom }
-      : { text: `${startFallback} ${startLabel}`, style: 'primary' };
+  const startHasEmoji = /^\p{Extended_Pictographic}/u.test(startCfg.text);
+  const vipHasEmoji = /^\p{Extended_Pictographic}/u.test(vipCfg.text);
 
-  const vipBtn: TgReplyBtn =
-    vipCustom && /^\d{10,25}$/.test(vipCustom)
-      ? { text: vipLabel, style: 'success', icon_custom_emoji_id: vipCustom }
-      : { text: `${vipFallback} ${vipLabel}`, style: 'success' };
+  const startBtn: TgReplyBtn = startCfg.customEmojiId
+    ? { text: startCfg.text, style: 'primary', icon_custom_emoji_id: startCfg.customEmojiId }
+    : { text: !startHasEmoji && startCfg.fallback ? `${startCfg.fallback} ${startCfg.text}` : startCfg.text, style: 'primary' };
+
+  const vipBtn: TgReplyBtn = vipCfg.customEmojiId
+    ? { text: vipCfg.text, style: 'success', icon_custom_emoji_id: vipCfg.customEmojiId }
+    : { text: !vipHasEmoji && vipCfg.fallback ? `${vipCfg.fallback} ${vipCfg.text}` : vipCfg.text, style: 'success' };
 
   return {
     keyboard: [[startBtn, vipBtn]],
@@ -818,7 +981,6 @@ function getBottomReplyKeyboard(lang: 'en' | 'bn' = 'en') {
 
 // Layered color-graded inline tool grid inside chat (Admin Panel shown ONLY to Bot Owner)
 function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_keyboard: TgInlineBtn[][] } {
-  const isBn = lang === 'bn';
   const map = getEmojiMap();
   const miniAppUrl = getMiniAppUrl();
   const miniAppFutureUrl = getMiniAppTabUrl('FUTURE');
@@ -826,105 +988,57 @@ function getToolsInlineKeyboard(lang: 'en' | 'bn', isOwner = false): { inline_ke
 
   if (miniAppUrl) {
     rows.push([
-      {
-        text: renderBotButtonLabel('btn_open_miniapp', lang, {}, map) || '🚀 Open Mini App',
-        web_app: { url: miniAppUrl },
-        style: 'danger',
-      },
+      makeTemplateWebAppBtn('btn_open_miniapp', 'miniapp', '🚀', miniAppUrl, lang, 'danger', map),
     ]);
   }
 
   const futureRow: TgInlineBtn[] = [
-    makeBtn(
-      'future',
-      renderBotButtonLabel('btn_future_signal', lang, {}, map),
-      '🔮',
-      'TOOL:FUTURE',
-      'success',
-      map,
-    ),
+    makeTemplateBtn('btn_future_signal', 'future', '🔮', 'TOOL:FUTURE', lang, 'success', map),
   ];
   if (miniAppFutureUrl) {
-    futureRow.push({
-      text: isBn ? '📲 Future Mini App' : '📲 Future in Mini App',
-      web_app: { url: miniAppFutureUrl },
-      style: 'primary',
-    });
+    futureRow.push(
+      makeTemplateWebAppBtn('btn_future_miniapp', 'miniapp_future', '📲', miniAppFutureUrl, lang, 'primary', map),
+    );
   }
 
   rows.push(
     [
-      makeBtn('live', renderBotButtonLabel('btn_live_signal', lang, {}, map), '⚡', 'TOOL:LIVE', 'primary', map),
-      makeBtn('auto', renderBotButtonLabel('btn_auto_signal', lang, {}, map), '🤖', 'TOOL:AUTO', 'success', map),
+      makeTemplateBtn('btn_live_signal', 'live', '⚡', 'TOOL:LIVE', lang, 'primary', map),
+      makeTemplateBtn('btn_auto_signal', 'auto', '🤖', 'TOOL:AUTO', lang, 'success', map),
     ],
     futureRow,
     [
-      makeBtn('checker', renderBotButtonLabel('btn_checker', lang, {}, map), '🔍', 'TOOL:CHECKER', 'primary', map),
-      makeBtn('perf', renderBotButtonLabel('btn_perf', lang, {}, map), '🏆', 'TOOL:PERF', 'primary', map),
+      makeTemplateBtn('btn_checker', 'checker', '🔍', 'TOOL:CHECKER', lang, 'primary', map),
+      makeTemplateBtn('btn_perf', 'perf', '🏆', 'TOOL:PERF', lang, 'primary', map),
     ],
     [
-      makeBtn('volatility', renderBotButtonLabel('btn_volatility', lang, {}, map), '📊', 'TOOL:VOLATILITY', 'primary', map),
-      makeBtn('pulse', renderBotButtonLabel('btn_pulse', lang, {}, map), '📡', 'TOOL:PULSE', 'primary', map),
+      makeTemplateBtn('btn_volatility', 'volatility', '📊', 'TOOL:VOLATILITY', lang, 'primary', map),
+      makeTemplateBtn('btn_pulse', 'pulse', '📡', 'TOOL:PULSE', lang, 'primary', map),
     ],
     [
-      makeBtn('results', renderBotButtonLabel('btn_results', lang, {}, map), '📈', 'TOOL:RESULTS', 'success', map),
+      makeTemplateBtn('btn_results', 'results', '📈', 'TOOL:RESULTS', lang, 'success', map),
     ],
     [
-      makeBtn('pair', renderBotButtonLabel('btn_pair', lang, {}, map), '🎯', 'TOOL:PAIR', 'primary', map),
-      makeBtn('payout', renderBotButtonLabel('btn_payouts', lang, {}, map), '💰', 'TOOL:PAYOUTS', 'primary', map),
+      makeTemplateBtn('btn_pair', 'pair', '🎯', 'TOOL:PAIR', lang, 'primary', map),
+      makeTemplateBtn('btn_payouts', 'payout', '💰', 'TOOL:PAYOUTS', lang, 'primary', map),
     ],
     [
-      makeBtn('news', renderBotButtonLabel('btn_news', lang, {}, map), '📰', 'TOOL:NEWS', 'primary', map),
-      makeBtn('aiscan', renderBotButtonLabel('btn_aiscan', lang, {}, map), '📸', 'TOOL:AISCAN', 'primary', map),
+      makeTemplateBtn('btn_news', 'news', '📰', 'TOOL:NEWS', lang, 'primary', map),
+      makeTemplateBtn('btn_aiscan', 'aiscan', '📸', 'TOOL:AISCAN', lang, 'primary', map),
     ],
     [
-      makeBtn(
-        'crown',
-        renderBotButtonLabel('btn_plans', lang, {}, map),
-        '👑',
-        'TOOL:PLANS',
-        'success',
-        map,
-      ),
+      makeTemplateBtn('btn_plans', 'crown', '👑', 'TOOL:PLANS', lang, 'success', map),
     ],
     [
-      makeBtn(
-        'settings',
-        isBn ? 'Settings / বাংলা' : 'Settings / EN',
-        '⚙️',
-        'TOOL:SETTINGS',
-        'primary',
-        map,
-      ),
-      makeBtn(
-        'back',
-        isBn ? 'রিফ্রেশ মেনু' : 'Refresh Menu',
-        '🔄',
-        'TOOL:MENU',
-        'danger',
-        map,
-      ),
+      makeTemplateBtn('btn_settings', 'settings', '⚙️', 'TOOL:SETTINGS', lang, 'primary', map),
+      makeTemplateBtn('btn_refresh_menu', 'refresh', '🔄', 'TOOL:MENU', lang, 'danger', map),
     ],
   );
 
   if (isOwner) {
     rows.push([
-      makeBtn(
-        'channel',
-        isBn ? 'চ্যানেল অটো সেন্ড' : 'Channel Auto Send',
-        '📢',
-        'ADMIN:CHANNELS',
-        'primary',
-        map,
-      ),
-      makeBtn(
-        'shield',
-        isBn ? 'ওনার এডমিন প্যানেল' : 'Owner Admin Panel',
-        '🛡️',
-        'TOOL:ADMIN',
-        'danger',
-        map,
-      ),
+      makeTemplateBtn('btn_channel_auto', 'channel', '📢', 'ADMIN:CHANNELS', lang, 'primary', map),
+      makeTemplateBtn('btn_owner_admin', 'shield', '🛡️', 'TOOL:ADMIN', lang, 'danger', map),
     ]);
   }
 
@@ -1079,7 +1193,7 @@ async function sendToolsMenu(
     }
   }
 
-  let cardHtml = `<blockquote><b>${brandIcon} ${escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || 'TRADER EYASIN X PRO')}</b></blockquote>`;
+  let cardHtml = `<blockquote><b>${brandIcon} ${escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || '𝐓𝐑𝐀𝐃𝐄𝐑 𝐄𝐘𝐀𝐒𝐈𝐍 𝐗 𝐏𝐑𝐎')}</b></blockquote>`;
   if (user) {
     const q = getUserDailyQuota(user);
     const today = getUserTodayOutcomeSummary(user.telegram_id);
@@ -1088,10 +1202,10 @@ async function sendToolsMenu(
     const mtgLabel = getMtgLabel(user);
     const quotaIcon = ce('quota', '🆓', map);
     const planLine = q.isPaid
-      ? `${crownIcon} <b>Plan:</b> <code>${escapeHtml(user.membership_plan)} PRO</code> · ✨ <code>UNLIMITED</code>`
-      : `${quotaIcon} <b>Plan:</b> <code>FREE</code> · ${liveIcon} Live <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} Future <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
-    const setupLine = `${settingsIcon} <b>Setup:</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(filterLabel)}</code> · <code>${escapeHtml(mtgLabel)}</code>`;
-    const todayLine = `${resultsIcon} <b>Today:</b> <code>${today.wins}W - ${today.losses}L</code>`;
+      ? `${crownIcon} <b>𝐏𝐥𝐚𝐧 :</b> <code>${escapeHtml(user.membership_plan)} PRO</code> · ✨ <code>UNLIMITED</code>`
+      : `${quotaIcon} <b>𝐏𝐥𝐚𝐧 :</b> <code>FREE</code> · ${liveIcon} 𝐋𝐢𝐯𝐞 <code>${q.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · ${futureIcon} 𝐅𝐮𝐭𝐮𝐫𝐞 <code>${q.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`;
+    const setupLine = `${settingsIcon} <b>𝐒𝐞𝐭𝐮𝐩 :</b> <code>${escapeHtml(tfLabel)}</code> · <code>${escapeHtml(filterLabel)}</code> · <code>${escapeHtml(mtgLabel)}</code>`;
+    const todayLine = `${resultsIcon} <b>𝐓𝐨𝐝𝐚𝐲 :</b> <code>${today.wins}W - ${today.losses}L</code>`;
     cardHtml = renderBotTemplate('main_menu_card', lang, {
       plan_line: planLine,
       setup_line: setupLine,
@@ -1143,9 +1257,9 @@ async function sendMembershipGateMessage(
 
   const text = [
     `<blockquote>${header}`,
-    `🆔 <b>TG ID:</b> <code>${escapeHtml(user.telegram_id)}</code>`,
-    `${ce('shield', '🛡️', map)} <b>Status:</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
-    `${ce('volatility', '📊', map)} <b>${isBn ? 'আজকের ফ্রি কোটা' : 'Today Quota'}:</b> Live <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
+    `🆔 <b>𝐓𝐆 𝐈𝐃 :</b> <code>${escapeHtml(user.telegram_id)}</code>`,
+    `${ce('shield', '🛡️', map)} <b>𝐒𝐭𝐚𝐭𝐮𝐬 :</b> <code>${escapeHtml(user.membership_status)}</code> · <code>${escapeHtml(planCode)}</code>`,
+    `${ce('volatility', '📊', map)} <b>${isBn ? 'আজকের ফ্রি কোটা' : '𝐓𝐨𝐝𝐚𝐲 𝐐𝐮𝐨𝐭𝐚'} :</b> 𝐋𝐢𝐯𝐞 <code>${q.liveRemaining ?? '∞'}/${FREE_DAILY_LIMITS.LIVE}</code> · 𝐅𝐮𝐭𝐮𝐫𝐞 <code>${q.futureRemaining ?? '∞'}/${FREE_DAILY_LIMITS.FUTURE}</code></blockquote>`,
     '',
     plansBody,
   ].join('\n');
@@ -1153,10 +1267,10 @@ async function sendMembershipGateMessage(
   const markup: { inline_keyboard: TgInlineBtn[][] } = {
     inline_keyboard: [
       [
-        makeBtn('brand', `Request Weekly ($${MEMBERSHIP_PLANS.WEEKLY.priceUsd})`, '💎', 'REQ_PLAN:WEEKLY', 'primary', map),
-        makeBtn('crown', `Request Monthly ($${MEMBERSHIP_PLANS.MONTHLY.priceUsd})`, '👑', 'REQ_PLAN:MONTHLY', 'success', map),
+        makeBtn('brand', `𝐑𝐞𝐪𝐮𝐞𝐬𝐭 𝐖𝐞𝐞𝐤𝐥𝐲 ($${MEMBERSHIP_PLANS.WEEKLY.priceUsd})`, '💎', 'REQ_PLAN:WEEKLY', 'primary', map),
+        makeBtn('crown', `𝐑𝐞𝐪𝐮𝐞𝐬𝐭 𝐌𝐨𝐧𝐭𝐡𝐥𝐲 ($${MEMBERSHIP_PLANS.MONTHLY.priceUsd})`, '👑', 'REQ_PLAN:MONTHLY', 'success', map),
       ],
-      [makeBtn('back', isBn ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+      [makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)],
     ],
   };
 
@@ -1173,63 +1287,68 @@ async function sendSettingsMenu(chatId: number, user: UserRow, editMessageId?: n
   const shieldIcon = ce('shield', '🛡', map);
   const clockIcon = ce('clock', '⏱', map);
   const customCount = Object.keys(map).length;
+  const devLine = renderBotTemplate('developer_line', lang, {}, map);
 
   const isOwner = isBotOwner(user.telegram_id);
   const text =
     lang === 'bn'
       ? [
-          `<blockquote><b>${settingsIcon} সেটিংস ও পছন্দসমূহ</b>`,
-          '🌐 <b>ভাষা:</b> <code>বাংলা</code>',
-          `${clockIcon} <b>টাইমফ্রেম:</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
-          `📊 <b>মার্কেট ফিল্টার:</b> <code>${escapeHtml(filter)}</code>`,
-          `${shieldIcon} <b>MTG মোড:</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
-          ...(isOwner ? [`✨ <b>Premium Emoji:</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} টি সেট করা</code>`] : []),
-          '</blockquote>',
+          `<blockquote>${settingsIcon} <b>সেটিংস ও পছন্দসমূহ</b>`,
+          '━━━━━━━━━━━━━━━',
+          '🌐 <b>ভাষা :</b> <code>বাংলা</code>',
+          `${clockIcon} <b>টাইমফ্রেম :</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
+          `📊 <b>মার্কেট ফিল্টার :</b> <code>${escapeHtml(filter)}</code>`,
+          `${shieldIcon} <b>𝐌𝐓𝐆 মোড :</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
+          ...(isOwner ? [`✨ <b>𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢 :</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} টি সেট করা</code>`] : []),
+          '━━━━━━━━━━━━━━━',
+          `${devLine}</blockquote>`,
           '',
           '👇 <i>যেকোনো অপশন পরিবর্তন করতে ট্যাপ করুন:</i>',
         ].join('\n')
       : [
-          `<blockquote><b>${settingsIcon} Settings &amp; Preferences</b>`,
-          '🌐 <b>Language:</b> <code>English</code>',
-          `${clockIcon} <b>Timeframe:</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
-          `📊 <b>Market Filter:</b> <code>${escapeHtml(filter)}</code>`,
-          `${shieldIcon} <b>MTG Mode:</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
-          ...(isOwner ? [`✨ <b>Premium Emojis:</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} active</code>`] : []),
-          '</blockquote>',
+          `<blockquote>${settingsIcon} <b>𝐒𝐞𝐭𝐭𝐢𝐧𝐠𝐬 &amp; 𝐏𝐫𝐞𝐟𝐞𝐫𝐞𝐧𝐜𝐞𝐬</b>`,
+          '━━━━━━━━━━━━━━━',
+          '🌐 <b>𝐋𝐚𝐧𝐠𝐮𝐚𝐠𝐞 :</b> <code>English</code>',
+          `${clockIcon} <b>𝐓𝐢𝐦𝐞𝐟𝐫𝐚𝐦𝐞 :</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
+          `📊 <b>𝐌𝐚𝐫𝐤𝐞𝐭 𝐅𝐢𝐥𝐭𝐞𝐫 :</b> <code>${escapeHtml(filter)}</code>`,
+          `${shieldIcon} <b>𝐌𝐓𝐆 𝐌𝐨𝐝𝐞 :</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
+          ...(isOwner ? [`✨ <b>𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢𝐬 :</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} active</code>`] : []),
+          '━━━━━━━━━━━━━━━',
+          `${devLine}</blockquote>`,
           '',
-          '👇 <i>Tap any button below to update instantly:</i>',
+          '👇 <i>𝐓𝐚𝐩 𝐚𝐧𝐲 𝐛𝐮𝐭𝐭𝐨𝐧 𝐛𝐞𝐥𝐨𝐰 𝐭𝐨 𝐮𝐩𝐝𝐚𝐭𝐞 𝐢𝐧𝐬𝐭𝐚𝐧𝐭𝐥𝐲 :</i>',
         ].join('\n');
 
   const inlineRows: TgInlineBtn[][] = [
     [
-      { text: lang === 'en' ? '✓ English' : 'English', callback_data: 'SET_LANG:en', style: lang === 'en' ? 'success' : 'primary' },
+      { text: lang === 'en' ? '✓ 𝐄𝐧𝐠𝐥𝐢𝐬𝐡' : '𝐄𝐧𝐠𝐥𝐢𝐬𝐡', callback_data: 'SET_LANG:en', style: lang === 'en' ? 'success' : 'primary' },
       { text: lang === 'bn' ? '✓ বাংলা' : 'বাংলা', callback_data: 'SET_LANG:bn', style: lang === 'bn' ? 'success' : 'primary' },
     ],
     [
-      { text: tf === 60 ? '✓ M1' : 'M1', callback_data: 'SET_TF:60', style: tf === 60 ? 'success' : 'primary' },
-      { text: tf === 120 ? '✓ M2' : 'M2', callback_data: 'SET_TF:120', style: tf === 120 ? 'success' : 'primary' },
-      { text: tf === 300 ? '✓ M5' : 'M5', callback_data: 'SET_TF:300', style: tf === 300 ? 'success' : 'primary' },
-      { text: tf === 900 ? '✓ M15' : 'M15', callback_data: 'SET_TF:900', style: tf === 900 ? 'success' : 'primary' },
+      { text: tf === 60 ? '✓ 𝐌𝟏' : '𝐌𝟏', callback_data: 'SET_TF:60', style: tf === 60 ? 'success' : 'primary' },
+      { text: tf === 120 ? '✓ 𝐌𝟐' : '𝐌𝟐', callback_data: 'SET_TF:120', style: tf === 120 ? 'success' : 'primary' },
+      { text: tf === 300 ? '✓ 𝐌𝟓' : '𝐌𝟓', callback_data: 'SET_TF:300', style: tf === 300 ? 'success' : 'primary' },
+      { text: tf === 900 ? '✓ 𝐌𝟏𝟓' : '𝐌𝟏𝟓', callback_data: 'SET_TF:900', style: tf === 900 ? 'success' : 'primary' },
     ],
     [
-      { text: filter === 'ALL' ? '✓ ALL' : 'ALL', callback_data: 'SET_FILTER:ALL', style: filter === 'ALL' ? 'success' : 'primary' },
-      { text: filter === 'OTC' ? '✓ OTC' : 'OTC', callback_data: 'SET_FILTER:OTC', style: filter === 'OTC' ? 'success' : 'primary' },
-      { text: filter === 'REAL' ? '✓ REAL' : 'REAL', callback_data: 'SET_FILTER:REAL', style: filter === 'REAL' ? 'success' : 'primary' },
+      { text: filter === 'ALL' ? '✓ 𝐀𝐋𝐋' : '𝐀𝐋𝐋', callback_data: 'SET_FILTER:ALL', style: filter === 'ALL' ? 'success' : 'primary' },
+      { text: filter === 'OTC' ? '✓ 𝐎𝐓𝐂' : '𝐎𝐓𝐂', callback_data: 'SET_FILTER:OTC', style: filter === 'OTC' ? 'success' : 'primary' },
+      { text: filter === 'REAL' ? '✓ 𝐑𝐄𝐀𝐋' : '𝐑𝐄𝐀𝐋', callback_data: 'SET_FILTER:REAL', style: filter === 'REAL' ? 'success' : 'primary' },
     ],
     [
-      { text: mtg === 1 ? '✓ 1-Step MTG' : '1-Step MTG', callback_data: 'SET_MTG:1', style: mtg === 1 ? 'success' : 'primary' },
-      { text: mtg === 0 ? '✓ No MTG' : 'No MTG', callback_data: 'SET_MTG:0', style: mtg === 0 ? 'success' : 'primary' },
+      { text: mtg === 1 ? '✓ 𝟏-𝐒𝐭𝐞𝐩 𝐌𝐓𝐆' : '𝟏-𝐒𝐭𝐞𝐩 𝐌𝐓𝐆', callback_data: 'SET_MTG:1', style: mtg === 1 ? 'success' : 'primary' },
+      { text: mtg === 0 ? '✓ 𝐍𝐨 𝐌𝐓𝐆' : '𝐍𝐨 𝐌𝐓𝐆', callback_data: 'SET_MTG:0', style: mtg === 0 ? 'success' : 'primary' },
     ],
   ];
 
   if (isOwner) {
     inlineRows.push([
-      makeBtn('brand', lang === 'bn' ? 'Premium Emoji স্টুডিও' : 'Premium Emoji Studio', '✨', 'TOOL:EMOJIS', 'success', map),
-      makeBtn('shield', lang === 'bn' ? 'এডমিন প্যানেল' : 'Admin Panel', '🛡', 'TOOL:ADMIN', 'danger', map),
+      makeBtn('brand', lang === 'bn' ? '𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢 স্টুডিও' : '𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢 𝐒𝐭𝐮𝐝𝐢𝐨', '✨', 'TOOL:EMOJIS', 'success', map),
+      makeBtn('shield', lang === 'bn' ? 'এডমিন প্যানেল' : '𝐀𝐝𝐦𝐢𝐧 𝐏𝐚𝐧𝐞𝐥', '🛡', 'TOOL:ADMIN', 'danger', map),
     ]);
   }
 
-  inlineRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+  inlineRows.push([makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)]);
 
   await sendOrEditMessage(chatId, text, { inline_keyboard: inlineRows }, editMessageId);
 }
@@ -1254,20 +1373,20 @@ async function sendEmojiStudioMenu(chatId: number, user: UserRow, editMessageId?
   const text =
     lang === 'bn'
       ? [
-          `<blockquote><b>✨ প্রিমিয়াম ইমোজি স্টুডিও (${activeCount}/${BOT_EMOJI_SLOTS.length} সক্রিয়)</b>`,
-          `🎨 <b>বর্তমান প্রিভিউ:</b> ${previewLine}</blockquote>`,
+          `<blockquote>✨ <b>প্রিমিয়াম ইমোজি স্টুডিও (${activeCount}/${BOT_EMOJI_SLOTS.length} সক্রিয়)</b>`,
+          `🎨 <b>বর্তমান প্রিভিউ :</b> ${previewLine}</blockquote>`,
           '',
           activeSlot
-            ? `🎯 <b>সিলেক্টেড স্লট:</b> <code>${escapeHtml(activeSlot)}</code>\n<i>এখন এই চ্যাটে আপনার পছন্দের ১টি Telegram Premium Emoji পাঠান!</i>`
-            : '👇 <b>কিভাবে প্রিমিয়াম ইমোজি সেট করবেন (৩টি সহজ উপায়):</b>\n• ১টি বা একাধিক <b>Telegram Premium Emoji</b> একসাথে চ্যাটে পাঠান — অটো সেট হয়ে যাবে!\n• অথবা আপনার ইমোজি প্যাকের লিংক পাঠান (যেমন: <code>t.me/addemoji/PackName</code>)\n• অথবা নিচের যেকোনো বাটন ট্যাপ করে আলাদা ইমোজি সেট করুন:',
+            ? `🎯 <b>সিলেক্টেড স্লট :</b> <code>${escapeHtml(activeSlot)}</code>\n<i>এখন এই চ্যাটে আপনার পছন্দের ১টি Telegram Premium Emoji পাঠান!</i>`
+            : '👇 <b>কিভাবে প্রিমিয়াম ইমোজি সেট করবেন (৩টি সহজ উপায়) :</b>\n• ১টি বা একাধিক <b>Telegram Premium Emoji</b> একসাথে চ্যাটে পাঠান — অটো সেট হয়ে যাবে!\n• অথবা আপনার ইমোজি প্যাকের লিংক পাঠান (যেমন: <code>t.me/addemoji/PackName</code>)\n• অথবা নিচের যেকোনো বাটন ট্যাপ করে আলাদা ইমোজি সেট করুন:',
         ].join('\n')
       : [
-          `<blockquote><b>✨ Premium Emoji Studio (${activeCount}/${BOT_EMOJI_SLOTS.length} active)</b>`,
-          `🎨 <b>Current Preview:</b> ${previewLine}</blockquote>`,
+          `<blockquote>✨ <b>𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢 𝐒𝐭𝐮𝐝𝐢𝐨 (${activeCount}/${BOT_EMOJI_SLOTS.length} 𝐚𝐜𝐭𝐢𝐯𝐞)</b>`,
+          `🎨 <b>𝐂𝐮𝐫𝐫𝐞𝐧𝐭 𝐏𝐫𝐞𝐯𝐢𝐞𝐰 :</b> ${previewLine}</blockquote>`,
           '',
           activeSlot
-            ? `🎯 <b>Waiting for slot:</b> <code>${escapeHtml(activeSlot)}</code>\n<i>Send any 1 Telegram Premium Emoji in this chat right now!</i>`
-            : '👇 <b>3 Easy Ways to Load Your Telegram Premium Emojis:</b>\n• Send <b>1 or multiple Premium Emojis</b> directly in chat — auto-mapped instantly!\n• Or send a pack link (e.g. <code>t.me/addemoji/PackName</code>)\n• Or tap any slot below to assign a specific button/icon:',
+            ? `🎯 <b>𝐖𝐚𝐢𝐭𝐢𝐧𝐠 𝐟𝐨𝐫 𝐬𝐥𝐨𝐭 :</b> <code>${escapeHtml(activeSlot)}</code>\n<i>𝐒𝐞𝐧𝐝 𝐚𝐧𝐲 𝟏 𝐓𝐞𝐥𝐞𝐠𝐫𝐚𝐦 𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢 𝐢𝐧 𝐭𝐡𝐢𝐬 𝐜𝐡𝐚𝐭 𝐫𝐢𝐠𝐡𝐭 𝐧𝐨𝐰!</i>`
+            : '👇 <b>𝟑 𝐄𝐚𝐬𝐲 𝐖𝐚𝐲𝐬 𝐭𝐨 𝐋𝐨𝐚𝐝 𝐘𝐨𝐮𝐫 𝐓𝐞𝐥𝐞𝐠𝐫𝐚𝐦 𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢𝐬 :</b>\n• 𝐒𝐞𝐧𝐝 <b>𝟏 𝐨𝐫 𝐦𝐮𝐥𝐭𝐢𝐩𝐥𝐞 𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢𝐬</b> 𝐝𝐢𝐫𝐞𝐜𝐭𝐥𝐲 𝐢𝐧 𝐜𝐡𝐚𝐭 — 𝐚𝐮𝐭𝐨-𝐦𝐚𝐩𝐩𝐞𝐝 𝐢𝐧𝐬𝐭𝐚𝐧𝐭𝐥𝐲!\n• 𝐎𝐫 𝐬𝐞𝐧𝐝 𝐚 𝐩𝐚𝐜𝐤 𝐥𝐢𝐧𝐤 (e.g. <code>t.me/addemoji/PackName</code>)\n• 𝐎𝐫 𝐭𝐚𝐩 𝐚𝐧𝐲 𝐬𝐥𝐨𝐭 𝐛𝐞𝐥𝐨𝐰 𝐭𝐨 𝐚𝐬𝐬𝐢𝐠𝐧 𝐚 𝐬𝐩𝐞𝐜𝐢𝐟𝐢𝐜 𝐛𝐮𝐭𝐭𝐨𝐧/𝐢𝐜𝐨𝐧:',
         ].join('\n');
 
   const rows: TgInlineBtn[][] = [];
@@ -1289,10 +1408,10 @@ async function sendEmojiStudioMenu(chatId: number, user: UserRow, editMessageId?
   }
 
   rows.push([
-    makeBtn('brand', lang === 'bn' ? 'প্রিভিউ মেনু' : 'Preview Menu', '👀', 'TOOL:MENU', 'success', map),
-    { text: lang === 'bn' ? '🗑 সব রিসেট' : '🗑 Reset All', callback_data: 'EMOJI_RESET', style: 'danger' },
+    makeBtn('brand', lang === 'bn' ? 'প্রিভিউ মেনু' : '𝐏𝐫𝐞𝐯𝐢𝐞𝐰 𝐌𝐞𝐧𝐮', '👀', 'TOOL:MENU', 'success', map),
+    { text: lang === 'bn' ? '🗑 সব রিসেট' : '🗑 𝐑𝐞𝐬𝐞𝐭 𝐀𝐥𝐥', callback_data: 'EMOJI_RESET', style: 'danger' },
   ]);
-  rows.push([makeBtn('back', lang === 'bn' ? 'ফিরে যান' : 'Back', '⬅️', 'TOOL:SETTINGS', 'danger', map)]);
+  rows.push([makeTemplateBtn('btn_back', 'back', '⬅️', 'TOOL:SETTINGS', lang, 'danger', map)]);
 
   await sendOrEditMessage(chatId, text, { inline_keyboard: rows }, editMessageId);
 }
@@ -1303,30 +1422,23 @@ async function sendLiveMarketTypeMenu(chatId: number, user: UserRow, editMessage
   const tfLabel = formatTimeframeLabel(user.preferred_tf || 60).toUpperCase();
   const mtgLabel = getMtgLabel(user);
   const map = getEmojiMap();
-  const pulseIcon = ce('pulse', '🌐', map);
-  const settingsIcon = ce('settings', '⚙️', map);
 
-  const text =
-    lang === 'bn'
-      ? [
-          `<blockquote><b>${pulseIcon} মার্কেট টাইপ নির্বাচন করুন</b>`,
-          `${settingsIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
-          '',
-          '👇 <i>একটি মার্কেট বেছে নিন — সাথে সাথে লাইভ অ্যানালাইসিস শুরু হবে।</i>',
-        ].join('\n')
-      : [
-          `<blockquote><b>${pulseIcon} Select Market Type</b>`,
-          `${settingsIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
-          '',
-          '👇 <i>Pick a market — live analysis generates your signal instantly.</i>',
-        ].join('\n');
+  const text = renderBotTemplate(
+    'market_type_menu',
+    lang,
+    {
+      tf: escapeHtml(tfLabel),
+      mtg: escapeHtml(mtgLabel),
+    },
+    map,
+  );
 
   const markup: { inline_keyboard: TgInlineBtn[][] } = {
     inline_keyboard: [
-      [makeBtn('live', 'OTC Markets', '🔥', 'LIVE_MKT:OTC', 'primary', map)],
-      [makeBtn('results', 'LIVE Markets (Real)', '📈', 'LIVE_MKT:REAL', 'success', map)],
-      [makeBtn('settings', 'Settings', '⚙️', 'TOOL:SETTINGS', 'primary', map)],
-      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Back to Menu', '⬅️', 'TOOL:MENU', 'danger', map)],
+      [makeTemplateBtn('btn_otc_markets', 'otc', '🔥', 'LIVE_MKT:OTC', lang, 'primary', map)],
+      [makeTemplateBtn('btn_real_markets', 'real_market', '📈', 'LIVE_MKT:REAL', lang, 'success', map)],
+      [makeTemplateBtn('btn_settings', 'settings', '⚙️', 'TOOL:SETTINGS', lang, 'primary', map)],
+      [makeTemplateBtn('btn_back', 'back', '⬅️', 'TOOL:MENU', lang, 'danger', map)],
     ],
   };
 
@@ -1345,39 +1457,23 @@ async function sendAnalysisModeMenu(
   const mtgLabel = getMtgLabel(user);
   const marketLabel = marketType === 'OTC' ? 'OTC' : 'LIVE';
   const map = getEmojiMap();
-  const settingsIcon = ce('settings', '⚙️', map);
-  const clockIcon = ce('clock', '⏱', map);
-  const pairIcon = ce('pair', '🎯', map);
-  const volIcon = ce('volatility', '📊', map);
 
-  const text =
-    lang === 'bn'
-      ? [
-          `<blockquote><b>${settingsIcon} অ্যানালাইসিস মোড (${marketLabel})</b>`,
-          `${clockIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
-          '',
-          `<b>${pairIcon} Auto Detect #1 Pairs:</b>`,
-          `<i>সব ${marketLabel} (80%+ পেআউট) পেয়ার স্ক্যান করে সবচেয়ে শক্তিশালী #1 এন্ট্রি খুঁজে দেয়।</i>`,
-          '',
-          `<b>${volIcon} Select Manual Pairs:</b>`,
-          '<i>সর্বোচ্চ পেআউট থেকে সর্বনিম্ন পেআউট অনুযায়ী পেয়ার দেখে নিজের পছন্দের পেয়ার স্ক্যান করুন।</i>',
-        ].join('\n')
-      : [
-          `<blockquote><b>${settingsIcon} Select Analysis Mode (${marketLabel})</b>`,
-          `${clockIcon} <b>TF:</b> <code>${escapeHtml(tfLabel)}</code> · <b>MTG:</b> <code>${escapeHtml(mtgLabel)}</code></blockquote>`,
-          '',
-          `<b>${pairIcon} Auto Detect #1 Pairs:</b>`,
-          `<i>Auto-scans 80%+ payout ${marketLabel} pairs &amp; hunts the #1 best confluence entry.</i>`,
-          '',
-          `<b>${volIcon} Select Manual Pairs:</b>`,
-          `<i>Browse live ${marketLabel} pairs sorted highest to lowest payout.</i>`,
-        ].join('\n');
+  const text = renderBotTemplate(
+    'analysis_mode_menu',
+    lang,
+    {
+      market_label: marketLabel,
+      tf: escapeHtml(tfLabel),
+      mtg: escapeHtml(mtgLabel),
+    },
+    map,
+  );
 
   const markup: { inline_keyboard: TgInlineBtn[][] } = {
     inline_keyboard: [
-      [makeBtn('live', 'Auto Detect #1 Pairs', '⚡', `SCAN_AUTO:${marketType}`, 'success', map)],
-      [makeBtn('volatility', 'Select Manual Pairs', '📊', `PAIRS:${marketType}:0`, 'primary', map)],
-      [makeBtn('back', lang === 'bn' ? 'ফিরে যান' : 'Back', '⬅️', 'TOOL:LIVE', 'danger', map)],
+      [makeTemplateBtn('btn_auto_detect_pairs', 'live', '⚡', `SCAN_AUTO:${marketType}`, lang, 'success', map)],
+      [makeTemplateBtn('btn_manual_pairs', 'volatility', '📊', `PAIRS:${marketType}:0`, lang, 'primary', map)],
+      [makeTemplateBtn('btn_back', 'back', '⬅️', 'TOOL:LIVE', lang, 'danger', map)],
     ],
   };
 
@@ -1427,11 +1523,11 @@ async function sendManualPairsGrid(
   }
 
   const navRow: TgInlineBtn[] = [];
-  if (safePage > 0) navRow.push({ text: '⬅️ Prev', callback_data: `PAIRS:${marketType}:${safePage - 1}`, style: 'primary' });
-  if (safePage < totalPages - 1) navRow.push({ text: 'Next ➡️', callback_data: `PAIRS:${marketType}:${safePage + 1}`, style: 'primary' });
+  if (safePage > 0) navRow.push({ text: '⬅️ 𝐏𝐫𝐞𝐯', callback_data: `PAIRS:${marketType}:${safePage - 1}`, style: 'primary' });
+  if (safePage < totalPages - 1) navRow.push({ text: '𝐍𝐞𝐱𝐭 ➡️', callback_data: `PAIRS:${marketType}:${safePage + 1}`, style: 'primary' });
   if (navRow.length > 0) keyboardRows.push(navRow);
 
-  keyboardRows.push([makeBtn('back', 'Back', '⬅️', `LIVE_MKT:${marketType}`, 'danger', map)]);
+  keyboardRows.push([makeTemplateBtn('btn_back', 'back', '⬅️', `LIVE_MKT:${marketType}`, lang, 'danger', map)]);
 
   const highPayoutCount = filtered.filter((m) => m.payout >= 80).length;
   const volIcon = ce('volatility', '📊', map);
@@ -1439,12 +1535,12 @@ async function sendManualPairsGrid(
   const text =
     lang === 'bn'
       ? [
-          `<blockquote><b>${volIcon} একটি ${marketType} পেয়ার নির্বাচন করুন</b>`,
-          `${brandIcon} <b>মোট পেয়ার:</b> <code>${filtered.length}</code> · <b>80%+ পেআউট:</b> <code>${highPayoutCount}</code> · <b>পেজ:</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
+          `<blockquote>${volIcon} <b>একটি ${marketType} পেয়ার নির্বাচন করুন</b>`,
+          `${brandIcon} <b>মোট পেয়ার :</b> <code>${filtered.length}</code> · <b>80%+ পেআউট :</b> <code>${highPayoutCount}</code> · <b>পেজ :</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
         ].join('\n')
       : [
-          `<blockquote><b>${volIcon} Select a ${marketType} Pair</b>`,
-          `${brandIcon} <b>Total Pairs:</b> <code>${filtered.length}</code> · <b>80%+ Payout:</b> <code>${highPayoutCount}</code> · <b>Page:</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
+          `<blockquote>${volIcon} <b>𝐒𝐞𝐥𝐞𝐜𝐭 𝐚 ${marketType} 𝐏𝐚𝐢𝐫</b>`,
+          `${brandIcon} <b>𝐓𝐨𝐭𝐚𝐥 𝐏𝐚𝐢𝐫𝐬 :</b> <code>${filtered.length}</code> · <b>𝟖𝟎%+ 𝐏𝐚𝐲𝐨𝐮𝐭 :</b> <code>${highPayoutCount}</code> · <b>𝐏𝐚𝐠𝐞 :</b> <code>${safePage + 1}/${totalPages}</code></blockquote>`,
         ].join('\n');
 
   await sendOrEditMessage(chatId, text, { inline_keyboard: keyboardRows }, editMessageId);
@@ -1594,29 +1690,20 @@ async function deliverQualifiedSignal(params: {
   const map = getEmojiMap();
   const miniAppTargetUrl = mode === 'FUTURE' ? getMiniAppTabUrl('FUTURE') : getMiniAppUrl();
   const signalActionRows: TgInlineBtn[][] = [
-    [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
+    [makeTemplateBtn('btn_analysis_again', 'refresh', '🔄', againCallback, lang, 'success', map)],
     [
-      makeBtn('checker', lang === 'bn' ? 'রেজাল্ট চেক' : 'Check Result', '🔍', `CHECK_SIG:${signalId}`, 'primary', map),
-      makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', 'TOOL:LIVE', 'primary', map),
+      makeTemplateBtn('btn_check_result', 'checker', '🔍', `CHECK_SIG:${signalId}`, lang, 'primary', map),
+      makeTemplateBtn('btn_change_pair', 'volatility', '📊', 'TOOL:LIVE', lang, 'primary', map),
     ],
   ];
   if (miniAppTargetUrl) {
     signalActionRows.push([
-      {
-        text:
-          mode === 'FUTURE'
-            ? lang === 'bn'
-              ? '📲 Future Mini App খুলুন'
-              : '📲 Open Future in Mini App'
-            : lang === 'bn'
-              ? '📲 Mini App খুলুন'
-              : '📲 Open in Mini App',
-        web_app: { url: miniAppTargetUrl },
-        style: 'primary',
-      },
+      mode === 'FUTURE'
+        ? makeTemplateWebAppBtn('btn_future_miniapp', 'miniapp_future', '📲', miniAppTargetUrl, lang, 'primary', map)
+        : makeTemplateWebAppBtn('btn_open_miniapp', 'miniapp', '🚀', miniAppTargetUrl, lang, 'primary', map),
     ]);
   }
-  signalActionRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+  signalActionRows.push([makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)]);
   const actionKeyboard: { inline_keyboard: TgInlineBtn[][] } = {
     inline_keyboard: signalActionRows,
   };
@@ -1801,18 +1888,16 @@ async function runBotScanner(
 
       const noSignalMiniAppUrl = mode === 'FUTURE' ? getMiniAppTabUrl('FUTURE') : getMiniAppUrl();
       const noSignalRows: TgInlineBtn[][] = [
-        [makeBtn('auto', lang === 'bn' ? 'আবার স্ক্যান করুন' : 'Analysis Again', '🔄', againCallback, 'success', map)],
+        [makeTemplateBtn('btn_analysis_again', 'refresh', '🔄', againCallback, lang, 'success', map)],
       ];
       if (noSignalMiniAppUrl) {
         noSignalRows.push([
-          {
-            text: mode === 'FUTURE' ? '📲 Open Future in Mini App' : '📲 Open in Mini App',
-            web_app: { url: noSignalMiniAppUrl },
-            style: 'primary',
-          },
+          mode === 'FUTURE'
+            ? makeTemplateWebAppBtn('btn_future_miniapp', 'miniapp_future', '📲', noSignalMiniAppUrl, lang, 'primary', map)
+            : makeTemplateWebAppBtn('btn_open_miniapp', 'miniapp', '🚀', noSignalMiniAppUrl, lang, 'primary', map),
         ]);
       }
-      noSignalRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+      noSignalRows.push([makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)]);
 
       await sendOrEditMessage(
         chatId,
@@ -1934,20 +2019,16 @@ async function runManualPairSignal(
 
       const manualMiniAppUrl = getMiniAppUrl();
       const manualNoSigRows: TgInlineBtn[][] = [
-        [makeBtn('auto', lang === 'bn' ? 'আবার অ্যানালাইজ করুন' : 'Analysis Again', '🔄', `ANALYZE_PAIR:${symbol}`, 'success', map)],
-        [makeBtn('live', lang === 'bn' ? 'Auto #1 Pair খুঁজুন' : 'Auto Detect #1 Pairs', '⚡', `SCAN_AUTO:${market.marketType}`, 'primary', map)],
-        [makeBtn('volatility', lang === 'bn' ? 'পেয়ার পরিবর্তন' : 'Change Pair', '📊', `PAIRS:${market.marketType}:0`, 'primary', map)],
+        [makeTemplateBtn('btn_analysis_again', 'refresh', '🔄', `ANALYZE_PAIR:${symbol}`, lang, 'success', map)],
+        [makeTemplateBtn('btn_auto_detect_pairs', 'live', '⚡', `SCAN_AUTO:${market.marketType}`, lang, 'primary', map)],
+        [makeTemplateBtn('btn_change_pair', 'volatility', '📊', `PAIRS:${market.marketType}:0`, lang, 'primary', map)],
       ];
       if (manualMiniAppUrl) {
         manualNoSigRows.push([
-          {
-            text: lang === 'bn' ? '📲 Mini App খুলুন' : '📲 Open in Mini App',
-            web_app: { url: manualMiniAppUrl },
-            style: 'primary',
-          },
+          makeTemplateWebAppBtn('btn_open_miniapp', 'miniapp', '🚀', manualMiniAppUrl, lang, 'primary', map),
         ]);
       }
-      manualNoSigRows.push([makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]);
+      manualNoSigRows.push([makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)]);
 
       await sendOrEditMessage(
         chatId,
@@ -2001,17 +2082,17 @@ function buildChannelInlineMarkup(): { inline_keyboard: TgInlineBtn[][] } | unde
   const map = getEmojiMap();
   const rows: TgInlineBtn[][] = [];
   if (botUsername) {
+    const brandEntry = map.brand;
+    const futureEntry = map.miniapp_future || map.future;
+    const brandCustom = brandEntry && /^\d{10,25}$/.test(brandEntry.emoji_id) ? brandEntry.emoji_id : undefined;
+    const futureCustom = futureEntry && /^\d{10,25}$/.test(futureEntry.emoji_id) ? futureEntry.emoji_id : undefined;
     rows.push([
-      {
-        text: `${ce('brand', '💎', map).replace(/<[^>]+>/g, '')} Open @${botUsername}`,
-        url: `https://t.me/${botUsername}`,
-        style: 'success',
-      },
-      {
-        text: '🔮 Future Mini App',
-        url: `https://t.me/${botUsername}?start=future`,
-        style: 'primary',
-      },
+      brandCustom
+        ? { text: `𝐎𝐩𝐞𝐧 @${botUsername}`, url: `https://t.me/${botUsername}`, icon_custom_emoji_id: brandCustom, style: 'success' }
+        : { text: `${(brandEntry?.fallback || '💎').trim()} 𝐎𝐩𝐞𝐧 @${botUsername}`, url: `https://t.me/${botUsername}`, style: 'success' },
+      futureCustom
+        ? { text: '𝐅𝐮𝐭𝐮𝐫𝐞 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩', url: `https://t.me/${botUsername}?start=future`, icon_custom_emoji_id: futureCustom, style: 'primary' }
+        : { text: `${(futureEntry?.fallback || '🔮').trim()} 𝐅𝐮𝐭𝐮𝐫𝐞 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩`, url: `https://t.me/${botUsername}?start=future`, style: 'primary' },
     ]);
   }
   return rows.length > 0 ? { inline_keyboard: rows } : undefined;
@@ -2027,8 +2108,8 @@ async function sendTradeResultCard(
   const entryHHMM = formatBdHHMM(sig.entry_candle_time);
   const dirIcon =
     sig.direction === 'CALL'
-      ? `${ce('call', '🟢', map)} CALL`
-      : `${ce('put', '🔴', map)} PUT`;
+      ? `${ce('call', '🟢', map)} 𝐂𝐀𝐋𝐋`
+      : `${ce('put', '🔴', map)} 𝐏𝐔𝐓`;
 
   const outcomeShort: 'WIN' | 'LOSS' | 'DRAW' | 'MTG 1 WIN' =
     sig.status === 'ACCURATE'
@@ -2099,8 +2180,8 @@ async function sendTradeResultCard(
     ? buildChannelInlineMarkup()
     : {
         inline_keyboard: [
-          [makeBtn('live', lang === 'bn' ? 'পরের সেরা সিগন্যাল স্ক্যান' : 'Scan Next #1 Signal', '⚡', 'TOOL:AUTO', 'success', map)],
-          [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '➡️', 'TOOL:MENU', 'danger', map)],
+          [makeBtn('live', lang === 'bn' ? 'পরের সেরা সিগন্যাল স্ক্যান' : '𝐒𝐜𝐚𝐧 𝐍𝐞𝐱𝐭 #𝟏 𝐒𝐢𝐠𝐧𝐚𝐥', '⚡', 'TOOL:AUTO', 'success', map)],
+          [makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)],
         ],
       };
 
@@ -2252,7 +2333,7 @@ async function handlePairInsight(
   ].join('\n');
 
   const backMarkup: { inline_keyboard: TgInlineBtn[][] } = {
-    inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
+    inline_keyboard: [[makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)]],
   };
 
   if (analysis.direction !== 'NEUTRAL') {
@@ -2273,7 +2354,7 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
   const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
   const map = getEmojiMap();
   const menuBtn: { inline_keyboard: TgInlineBtn[][] } = {
-    inline_keyboard: [[makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)]],
+    inline_keyboard: [[makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)]],
   };
 
   if (tool === 'MENU') {
@@ -2465,11 +2546,11 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
     const newsMiniUrl = getMiniAppTabUrl('NEWS');
     const newsKeyboard: TgInlineBtn[][] = [
       ...(newsMiniUrl
-        ? [[{ text: '📰 Open Full News Calendar', web_app: { url: newsMiniUrl }, style: 'primary' as const }]]
+        ? [[makeTemplateWebAppBtn('btn_news_miniapp', 'news', '📰', newsMiniUrl, lang, 'primary', map)]]
         : []),
       [
-        makeBtn('volatility', lang === 'bn' ? 'রিফ্রেশ নিউজ' : 'Refresh News', '🔄', 'TOOL:NEWS', 'success', map),
-        makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map),
+        makeBtn('refresh', lang === 'bn' ? 'রিফ্রেশ নিউজ' : '𝐑𝐞𝐟𝐫𝐞𝐬𝐡 𝐍𝐞𝐰𝐬', '🔄', 'TOOL:NEWS', 'success', map),
+        makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map),
       ],
     ];
     await sendOrEditMessage(chatId, sections.join('\n'), { inline_keyboard: newsKeyboard }, activeEditId);
@@ -2481,9 +2562,9 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
     const isPaid = isMembershipActive(user) || isBotOwner(user.telegram_id);
     const body = renderBotTemplate(isPaid ? 'ai_scan_prompt_pro' : 'ai_scan_prompt_free', lang, {}, map);
     const aiKeyboard: TgInlineBtn[][] = [
-      ...(aiMiniUrl ? [[{ text: '🤖 Open AI Scan in Mini App', web_app: { url: aiMiniUrl }, style: 'primary' as const }]] : []),
-      ...(!isPaid ? [[makeBtn('crown', lang === 'bn' ? 'প্রো প্ল্যান দেখুন' : 'View Pro Plans', '👑', 'TOOL:PLANS', 'success', map)]] : []),
-      [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+      ...(aiMiniUrl ? [[makeTemplateWebAppBtn('btn_aiscan_miniapp', 'miniapp_ai', '🤖', aiMiniUrl, lang, 'primary', map)]] : []),
+      ...(!isPaid ? [[makeTemplateBtn('btn_plans', 'crown', '👑', 'TOOL:PLANS', lang, 'success', map)]] : []),
+      [makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)],
     ];
     await sendOrEditMessage(chatId, body, { inline_keyboard: aiKeyboard }, editMessageId);
     return;
@@ -3997,15 +4078,16 @@ export async function testBotMessageTemplateInTelegram(
   }
   const map = getEmojiMap();
   const sampleVars: Record<string, string | number> = {
-    plan_line: `${ce('crown', '👑', map)} <b>Plan:</b> <code>MONTHLY PRO</code> · ✨ <code>UNLIMITED</code>`,
-    setup_line: `${ce('settings', '⚙️', map)} <b>Setup:</b> <code>M1</code> · <code>OTC</code> · <code>1-Step MTG</code>`,
-    today_line: `${ce('results', '📈', map)} <b>Today:</b> <code>14W - 1L</code>`,
+    plan_line: `${ce('crown', '👑', map)} <b>𝐏𝐥𝐚𝐧 :</b> <code>MONTHLY PRO</code> · ✨ <code>UNLIMITED</code>`,
+    setup_line: `${ce('settings', '⚙️', map)} <b>𝐒𝐞𝐭𝐮𝐩 :</b> <code>M1</code> · <code>OTC</code> · <code>1-Step MTG</code>`,
+    today_line: `${ce('results', '📈', map)} <b>𝐓𝐨𝐝𝐚𝐲 :</b> <code>14W - 1L</code>`,
     market_filter: 'OTC',
+    market_label: 'OTC',
     quota: 'UNLIMITED PRO',
     count: 24,
     asset: 'EURUSD OTC',
-    mode: 'AUTO #1 SIGNAL',
-    signal: `${ce('call', '🟢', map)} CALL ▲`,
+    mode: '𝐀𝐔𝐓𝐎 #𝟏 𝐒𝐈𝐆𝐍𝐀𝐋',
+    signal: `${ce('call', '🟢', map)} 𝐂𝐀𝐋𝐋 ▲`,
     trend: 'Uptrend Follow',
     score: 91,
     category: 'SURE SHOT',
@@ -4014,17 +4096,17 @@ export async function testBotMessageTemplateInTelegram(
     payout: 92,
     price: '1.08420',
     timeframe: 'M1',
-    entry_time: '21:15',
+    entry_time: '21:15 UTC+6',
     mtg: '1-Step MTG',
     id: 'SIG-PREVIEW',
-    news: `${ce('news', '📰', map)} <b>News Direction:</b> <code>Bullish USD bias</code>`,
+    news: `${ce('news', '📰', map)} <b>𝐍𝐞𝐰𝐬 𝐃𝐢𝐫𝐞𝐜𝐭𝐢𝐨𝐧 :</b> <code>Bullish USD bias</code>`,
     analysis: '54/60 Strategies (90%) · Bullish Engulfing · BOS · ADX 34 · RSI 58.2 · MTF BULLISH',
     channel_title: 'VIP Signals Channel',
     tf: 'M1',
     pace: '1m',
     auto_results: 'ON',
-    started_at: '21:00',
-    closed_at: '22:00',
+    started_at: '21:00 UTC+6',
+    closed_at: '22:00 UTC+6',
     total: 15,
     total_wins: 14,
     direct_wins: 11,
@@ -4057,8 +4139,57 @@ export async function testBotMessageTemplateInTelegram(
     payment_id: 108,
     tg_id: targetOwnerId,
   };
+
+  if (key.startsWith('btn_')) {
+    const btnSlotMap: Record<string, { slot: string; fb: string }> = {
+      btn_start_bot: { slot: 'brand', fb: '⚡' },
+      btn_get_unlimited: { slot: 'crown', fb: '👑' },
+      btn_open_miniapp: { slot: 'miniapp', fb: '🚀' },
+      btn_future_miniapp: { slot: 'miniapp_future', fb: '📲' },
+      btn_aiscan_miniapp: { slot: 'miniapp_ai', fb: '🤖' },
+      btn_news_miniapp: { slot: 'news', fb: '📰' },
+      btn_otc_markets: { slot: 'otc', fb: '🔥' },
+      btn_real_markets: { slot: 'real_market', fb: '📈' },
+      btn_auto_detect_pairs: { slot: 'live', fb: '⚡' },
+      btn_manual_pairs: { slot: 'volatility', fb: '📊' },
+      btn_live_signal: { slot: 'live', fb: '⚡' },
+      btn_auto_signal: { slot: 'auto', fb: '🤖' },
+      btn_future_signal: { slot: 'future', fb: '🔮' },
+      btn_checker: { slot: 'checker', fb: '🔍' },
+      btn_perf: { slot: 'perf', fb: '🏆' },
+      btn_volatility: { slot: 'volatility', fb: '📊' },
+      btn_pulse: { slot: 'pulse', fb: '📡' },
+      btn_results: { slot: 'results', fb: '📈' },
+      btn_pair: { slot: 'pair', fb: '🎯' },
+      btn_payouts: { slot: 'payout', fb: '💰' },
+      btn_news: { slot: 'news', fb: '📰' },
+      btn_aiscan: { slot: 'aiscan', fb: '📸' },
+      btn_plans: { slot: 'crown', fb: '👑' },
+      btn_settings: { slot: 'settings', fb: '⚙️' },
+      btn_refresh_menu: { slot: 'refresh', fb: '🔄' },
+      btn_main_menu: { slot: 'back', fb: '🏠' },
+      btn_back: { slot: 'back', fb: '⬅️' },
+      btn_analysis_again: { slot: 'refresh', fb: '🔄' },
+      btn_check_result: { slot: 'checker', fb: '🔍' },
+      btn_change_pair: { slot: 'volatility', fb: '📊' },
+      btn_channel_auto: { slot: 'channel', fb: '📢' },
+      btn_owner_admin: { slot: 'shield', fb: '🛡️' },
+    };
+    const meta = btnSlotMap[key] ?? { slot: 'brand', fb: '✨' };
+    const previewBtn = makeTemplateBtn(key, meta.slot, meta.fb, 'TOOL:MENU', lang, 'primary', map);
+    const res = await sendOrEditMessage(
+      Number(targetOwnerId),
+      `🧪 <b>𝐁𝐮𝐭𝐭𝐨𝐧 𝐏𝐫𝐞𝐯𝐢𝐞𝐰 (<code>${escapeHtml(key)}</code> · ${lang.toUpperCase()}) :</b>`,
+      { inline_keyboard: [[previewBtn]] },
+    );
+    if (res) {
+      return { ok: true, message: `Button preview sent to Owner TG ID ${targetOwnerId}!` };
+    }
+    return { ok: false, error: 'Failed to send button preview to Telegram.' };
+  }
+
   const rendered = renderBotTemplate(key, lang, sampleVars, map);
-  const res = await sendOrEditMessage(Number(targetOwnerId), `🧪 <b>Preview (<code>${escapeHtml(key)}</code> · ${lang.toUpperCase()}):</b>\n\n${rendered}`);
+  const res = await sendOrEditMessage(Number(targetOwnerId), `🧪 <b>𝐏𝐫𝐞𝐯𝐢𝐞𝐰 (<code>${escapeHtml(key)}</code> · ${lang.toUpperCase()}) :</b>\n\n${rendered}`);
   if (res) {
     return { ok: true, message: `Preview sent to Owner TG ID ${targetOwnerId}!` };
   }
@@ -4697,8 +4828,8 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         replyHtml,
         {
           inline_keyboard: [
-            ...(aiMiniUrl ? [[{ text: '🤖 Open AI Scan in Mini App', web_app: { url: aiMiniUrl }, style: 'primary' as const }]] : []),
-            [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+            ...(aiMiniUrl ? [[makeTemplateWebAppBtn('btn_aiscan_miniapp', 'miniapp_ai', '🤖', aiMiniUrl, lang, 'primary', map)]] : []),
+            [makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)],
           ],
         },
         statusId,
@@ -4961,13 +5092,13 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         await sendOrEditMessage(
           msg.chat.id,
           lang === 'bn'
-            ? '🔮 <b>Future Signal · HTF AI Mini App</b>\nনিচের বাটনে ক্লিক করে সরাসরি Mini App-এর <b>Future Signal</b> ট্যাবে যান অথবা বটের ভেতরেই স্ক্যান করুন।'
-            : '🔮 <b>Future Signal · HTF AI Mini App</b>\nTap below to launch directly into the <b>Future Signal</b> tab in the Mini App or scan inside the bot.',
+            ? '🔮 <b>𝐅𝐮𝐭𝐮𝐫𝐞 𝐒𝐢𝐠𝐧𝐚𝐥 · 𝐇𝐓𝐅 𝐀𝐈 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩</b>\nনিচের বাটনে ক্লিক করে সরাসরি Mini App-এর <b>Future Signal</b> ট্যাবে যান অথবা বটের ভেতরেই স্ক্যান করুন।'
+            : '🔮 <b>𝐅𝐮𝐭𝐮𝐫𝐞 𝐒𝐢𝐠𝐧𝐚𝐥 · 𝐇𝐓𝐅 𝐀𝐈 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩</b>\n𝐓𝐚𝐩 𝐛𝐞𝐥𝐨𝐰 𝐭𝐨 𝐥𝐚𝐮𝐧𝐜𝐡 𝐝𝐢𝐫𝐞𝐜𝐭𝐥𝐲 𝐢𝐧𝐭𝐨 𝐭𝐡𝐞 <b>𝐅𝐮𝐭𝐮𝐫𝐞 𝐒𝐢𝐠𝐧𝐚𝐥</b> 𝐭𝐚𝐛 𝐢𝐧 𝐭𝐡𝐞 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩 𝐨𝐫 𝐬𝐜𝐚𝐧 𝐢𝐧𝐬𝐢𝐝𝐞 𝐭𝐡𝐞 𝐛𝐨𝐭.',
           {
             inline_keyboard: [
-              [{ text: '🚀 Open Future in Mini App', web_app: { url: futureAppUrl }, style: 'success' }],
-              [makeBtn('future', 'Scan Future Signal in Bot', '🔮', 'TOOL:FUTURE', 'primary', map)],
-              [makeBtn('back', lang === 'bn' ? 'মেইন মেনু' : 'Main Menu', '🏠', 'TOOL:MENU', 'danger', map)],
+              [makeTemplateWebAppBtn('btn_future_miniapp', 'miniapp_future', '🚀', futureAppUrl, lang, 'success', map)],
+              [makeTemplateBtn('btn_future_signal', 'future', '🔮', 'TOOL:FUTURE', lang, 'primary', map)],
+              [makeTemplateBtn('btn_main_menu', 'back', '🏠', 'TOOL:MENU', lang, 'danger', map)],
             ],
           },
         );

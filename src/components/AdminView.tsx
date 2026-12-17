@@ -55,6 +55,32 @@ export function AdminView({ t, onMembershipChanged }: Props) {
   const [messageBusyKey, setMessageBusyKey] = useState<string | null>(null);
   const [messageNotice, setMessageNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [activeMsgField, setActiveMsgField] = useState<Record<string, 'text_en' | 'text_bn'>>({});
+  const [msgEmojiInserter, setMsgEmojiInserter] = useState<Record<string, { id: string; fb: string }>>({});
+
+  const convertToMathBold = (input: string): string => {
+    const protectedPattern =
+      /(<tg-emoji\b[^>]*>[\s\S]*?<\/tg-emoji>|<code\b[^>]*>[\s\S]*?<\/code>|<[^>]+>|&(?:[a-z]+|#\d+|#x[0-9a-f]+);|\{[^}]+\}|https?:\/\/\S+|@[A-Za-z0-9_]+|\/[A-Za-z0-9_]+)/gi;
+    return input
+      .split(protectedPattern)
+      .map((segment, idx) => {
+        if (idx % 2 === 1) return segment;
+        let out = '';
+        for (const ch of segment) {
+          const code = ch.charCodeAt(0);
+          if (code >= 65 && code <= 90) {
+            out += String.fromCodePoint(0x1d400 + (code - 65));
+          } else if (code >= 97 && code <= 122) {
+            out += String.fromCodePoint(0x1d41a + (code - 97));
+          } else if (code >= 48 && code <= 57) {
+            out += String.fromCodePoint(0x1d7ce + (code - 48));
+          } else {
+            out += ch;
+          }
+        }
+        return out;
+      })
+      .join('');
+  };
 
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1248,7 +1274,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 <h2 className="text-base font-semibold text-slate-100">Bot Messages &amp; Text Studio (A–Z)</h2>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Customize every welcome text, button label, signal card, WIN/LOSS banner, news/AI message, and developer signature across English &amp; Bangla.
+                Customize every welcome text, button label, signal card, WIN/LOSS banner, news/AI message, and Developer/OWNER signature. Paste any Telegram Premium <code className="text-slate-200">custom_emoji_id</code>, <code className="text-slate-200">{`{emoji:ID|🔥}`}</code>, or <code className="text-slate-200">&lt;tg-emoji&gt;</code> tag directly into any message or button and it runs live.
               </p>
             </div>
             <button
@@ -1393,6 +1419,24 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                           type="button"
                           disabled={isBusy}
                           onClick={() => {
+                            const updatedText = convertToMathBold(draft[targetField] || '');
+                            setMessageDrafts((prev) => ({
+                              ...prev,
+                              [tpl.key]: {
+                                ...draft,
+                                [targetField]: updatedText,
+                              },
+                            }));
+                          }}
+                          title="Convert plain letters/numbers in active box to Mathematical Bold (preserves tags, placeholders, @handles)"
+                          className="min-h-[38px] px-3 rounded-lg bg-indigo-500/15 border border-indigo-500/35 text-indigo-200 hover:bg-indigo-500/25 text-xs font-medium whitespace-nowrap disabled:opacity-50"
+                        >
+                          𝐁𝐨𝐥𝐝 ({targetField === 'text_bn' ? 'BN' : 'EN'})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
                             setMessageBusyKey(`TEST:${tpl.key}`);
                             setMessageNotice(null);
                             void api
@@ -1477,6 +1521,54 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                         ))}
                       </div>
                     )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <input
+                        type="text"
+                        value={msgEmojiInserter[tpl.key]?.id ?? ''}
+                        onChange={(e) =>
+                          setMsgEmojiInserter((prev) => ({
+                            ...prev,
+                            [tpl.key]: { id: e.target.value, fb: prev[tpl.key]?.fb ?? '🔥' },
+                          }))
+                        }
+                        placeholder="Paste Premium custom_emoji_id (e.g. 5368324170671202286)"
+                        className="flex-1 min-w-[200px] min-h-[34px] px-2.5 rounded-lg bg-[#0B1221] border border-slate-800 text-xs font-mono text-slate-100"
+                      />
+                      <input
+                        type="text"
+                        value={msgEmojiInserter[tpl.key]?.fb ?? '🔥'}
+                        onChange={(e) =>
+                          setMsgEmojiInserter((prev) => ({
+                            ...prev,
+                            [tpl.key]: { id: prev[tpl.key]?.id ?? '', fb: e.target.value },
+                          }))
+                        }
+                        placeholder="🔥"
+                        aria-label="Fallback emoji"
+                        className="w-12 min-h-[34px] px-1.5 text-center rounded-lg bg-[#0B1221] border border-slate-800 text-sm text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const entry = msgEmojiInserter[tpl.key];
+                          const match = (entry?.id || '').trim().match(/(\d{10,25})/);
+                          if (!match) {
+                            setMessageNotice({ kind: 'err', text: 'Paste a valid 10–25 digit Telegram custom_emoji_id first.' });
+                            return;
+                          }
+                          const fb = (entry?.fb || '').trim() || '✨';
+                          insertToken(`<tg-emoji emoji-id="${match[1]}">${fb}</tg-emoji>`);
+                          setMsgEmojiInserter((prev) => ({
+                            ...prev,
+                            [tpl.key]: { id: '', fb },
+                          }));
+                        }}
+                        className="min-h-[34px] px-3 rounded-lg bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 hover:bg-cyan-500/25 text-xs font-medium whitespace-nowrap"
+                      >
+                        + Insert Emoji ID ({targetField === 'text_bn' ? 'BN' : 'EN'})
+                      </button>
+                    </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                       <label className="space-y-1">
