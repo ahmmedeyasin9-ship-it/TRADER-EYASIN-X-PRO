@@ -73,12 +73,13 @@ async function requestJson<T>(
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
+    message?: string;
     code?: string;
     canForceSave?: boolean;
     cleanId?: string;
   };
   if (!res.ok || data.ok === false) {
-    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data.code, {
+    throw new ApiError(data.error || data.message || `Request failed (${res.status})`, res.status, data.code, {
       canForceSave: data.canForceSave,
       cleanId: data.cleanId,
     });
@@ -292,18 +293,39 @@ export const api = {
       'admin',
     ),
 
-  adminTestGemini: () =>
-    requestJson<{
-      ok: boolean;
-      configured: boolean;
-      keyStatus: GeminiDiagnosticSnapshot['keyStatus'];
+  adminTestGemini: async () => {
+    const headers = new Headers();
+    if (adminBearerToken) {
+      headers.set('Authorization', `Bearer ${adminBearerToken}`);
+    }
+    const res = await fetch('/api/admin/gemini-test', { method: 'POST', headers });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      configured?: boolean;
+      keyStatus?: GeminiDiagnosticSnapshot['keyStatus'];
       model?: string;
       latencyMs?: number;
       errorCode?: string;
-      message: string;
+      error?: string;
+      message?: string;
       replyPreview?: string;
       gemini?: GeminiDiagnosticSnapshot;
-    }>('/api/admin/gemini-test', { method: 'POST' }, 'admin'),
+    };
+    if (!res.ok) {
+      throw new ApiError(data.error || data.message || `Request failed (${res.status})`, res.status);
+    }
+    return {
+      ok: Boolean(data.ok),
+      configured: Boolean(data.configured),
+      keyStatus: data.keyStatus || 'MISSING',
+      model: data.model,
+      latencyMs: data.latencyMs,
+      errorCode: data.errorCode,
+      message: data.message || data.error || 'Gemini connection check finished.',
+      replyPreview: data.replyPreview,
+      gemini: data.gemini,
+    };
+  },
 
   adminGetCustomEmojis: () =>
     requestJson<{
