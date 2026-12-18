@@ -234,6 +234,12 @@ export interface TelegramUpdate {
       height?: number;
       file_size?: number;
     }>;
+    document?: {
+      file_id: string;
+      file_name?: string;
+      mime_type?: string;
+      file_size?: number;
+    };
     entities?: TgMessageEntity[];
     forward_from_chat?: TelegramChatObj;
     forward_origin?: {
@@ -5019,16 +5025,25 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     reactTelegramMessage(msg.chat.id, msg.message_id, '⚡');
   }
 
-  // Handle chart screenshot photos sent directly to the bot using Gemini Vision AI
-  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+  // Handle chart screenshot photos (or uncompressed image documents) sent directly to the bot using Gemini Vision AI
+  const docImageFileId =
+    msg.document?.file_id &&
+    typeof msg.document.mime_type === 'string' &&
+    msg.document.mime_type.toLowerCase().startsWith('image/') &&
+    (!msg.document.file_size || msg.document.file_size <= 10 * 1024 * 1024)
+      ? msg.document.file_id
+      : null;
+
+  if ((Array.isArray(msg.photo) && msg.photo.length > 0) || docImageFileId) {
     const map = getEmojiMap();
     if (!isMembershipActive(user) && !isBotOwner(tgId)) {
       await sendMembershipGateMessage(msg.chat.id, user, lang, 'PRO_TOOL');
       return;
     }
     const token = getBotToken();
-    const bestPhoto = msg.photo[msg.photo.length - 1];
-    if (!token || !bestPhoto?.file_id) {
+    const bestPhotoFileId =
+      Array.isArray(msg.photo) && msg.photo.length > 0 ? msg.photo[msg.photo.length - 1]?.file_id : docImageFileId;
+    if (!token || !bestPhotoFileId) {
       await sendOrEditMessage(msg.chat.id, '⚠️ Unable to read uploaded photo.');
       return;
     }
@@ -5040,7 +5055,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         : '🤖 <b>Gemini Vision AI scanning chart screenshot...</b>\n<code>[█████░░░░░] 55%</code>',
     );
     try {
-      const fileMeta = await callTelegramApi<{ file_path?: string }>('getFile', { file_id: bestPhoto.file_id });
+      const fileMeta = await callTelegramApi<{ file_path?: string }>('getFile', { file_id: bestPhotoFileId });
       if (!fileMeta?.file_path) {
         throw new Error('Could not download Telegram photo file.');
       }
@@ -5051,7 +5066,14 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       const arrBuf = await imgRes.arrayBuffer();
       const base64 = Buffer.from(arrBuf).toString('base64');
       const ext = fileMeta.file_path.toLowerCase();
-      const mimeType = ext.endsWith('.png') ? 'image/png' : ext.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+      const mimeType =
+        msg.document?.mime_type?.toLowerCase().startsWith('image/')
+          ? msg.document.mime_type
+          : ext.endsWith('.png')
+            ? 'image/png'
+            : ext.endsWith('.webp')
+              ? 'image/webp'
+              : 'image/jpeg';
       const captionHint = (msg.caption || '').trim().toUpperCase().match(/\b[A-Z]{6}(?:_?OTC)?\b/)?.[0];
 
       const analysis = await analyzeChartScreenshotWithFallback({

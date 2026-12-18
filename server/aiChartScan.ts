@@ -448,10 +448,25 @@ function extractInteractionJsonText(interaction: unknown): string {
   if (!interaction || typeof interaction !== 'object') return '';
   const obj = interaction as {
     output_text?: unknown;
+    steps?: Array<{ type?: string; text?: string; content?: Array<{ type?: string; text?: string }> }>;
     outputs?: Array<{ type?: string; text?: string; content?: Array<{ type?: string; text?: string }> }>;
   };
 
   let raw = typeof obj.output_text === 'string' ? obj.output_text.trim() : '';
+  if (!raw && Array.isArray(obj.steps)) {
+    const chunks: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type && step.type !== 'model_output') continue;
+      if (typeof step?.text === 'string') {
+        chunks.push(step.text);
+      } else if (Array.isArray(step?.content)) {
+        for (const part of step.content) {
+          if (typeof part?.text === 'string') chunks.push(part.text);
+        }
+      }
+    }
+    raw = chunks.join('\n').trim();
+  }
   if (!raw && Array.isArray(obj.outputs)) {
     const chunks: string[] = [];
     for (const item of obj.outputs) {
@@ -482,7 +497,7 @@ function extractInteractionJsonText(interaction: unknown): string {
   return fenceStripped;
 }
 
-function createGeminiClient(apiKey: string, timeoutMs = 25000): GoogleGenAI {
+function createGeminiClient(apiKey: string, timeoutMs = 45000): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -502,7 +517,7 @@ async function invokeGeminiVisionChartScan(params: {
   prompt: string;
 }): Promise<AiChartScanResult> {
   const { ai, model, mimeType, cleanBase64, prompt } = params;
-  const timeoutMs = model === 'gemini-3.5-flash-lite' ? 24000 : 32000;
+  const timeoutMs = model === 'gemini-3.5-flash-lite' ? 35000 : 35000;
 
   const interaction = await ai.interactions.create(
     {
@@ -689,7 +704,7 @@ export async function analyzeChartScreenshotWithFallback(params: {
   }
 
   const allowedMime = normalizeImageMime(params.mimeType);
-  const ai = createGeminiClient(apiKey, 32000);
+  const ai = createGeminiClient(apiKey, 45000);
 
   const prompt = [
     'Analyze this short-term OTC & FX binary candlestick chart screenshot across multi-strategy price action pillars:',
@@ -714,33 +729,45 @@ export async function analyzeChartScreenshotWithFallback(params: {
 
   let lastError: unknown = null;
   for (const model of modelsToTry) {
-    try {
-      const result = await invokeGeminiVisionChartScan({
-        ai,
-        model,
-        mimeType: allowedMime,
-        cleanBase64,
-        prompt,
-      });
-      if (params.optionalSymbol && result.detectedPair === 'Detected Chart') {
-        result.detectedPair = params.optionalSymbol;
-      }
-      return result;
-    } catch (err) {
-      lastError = err;
-      const { code, message } = sanitizeErrorMessage(err);
-      console.error(`[Gemini AI Scan] ${model} failed (${code}): ${message}`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = await invokeGeminiVisionChartScan({
+          ai,
+          model,
+          mimeType: allowedMime,
+          cleanBase64,
+          prompt,
+        });
+        modelCooldownUntilMs[model] = 0;
+        if (params.optionalSymbol && result.detectedPair === 'Detected Chart') {
+          result.detectedPair = params.optionalSymbol;
+        }
+        return result;
+      } catch (err) {
+        lastError = err;
+        const { code, message } = sanitizeErrorMessage(err);
+        console.error(`[Gemini AI Scan] ${model} attempt ${attempt + 1} failed (${code}): ${message}`);
 
-      if (isQuotaError(err)) {
-        modelCooldownUntilMs[model] =
-          Date.now() + (model === 'gemini-4-hydrogen' ? 30 * 60 * 1000 : 5 * 60 * 1000);
-      } else if (isTransientError(err)) {
-        modelCooldownUntilMs[model] = Date.now() + 2 * 60 * 1000;
-      }
+        if (attempt === 0 && model === 'gemini-3.5-flash-lite' && isTransientError(err)) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
 
-      if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+        if (isQuotaError(err)) {
+          modelCooldownUntilMs[model] = Date.now() + (model === 'gemini-4-hydrogen' ? 2 * 60 * 1000 : 30 * 1000);
+        } else if (isTransientError(err) && model === 'gemini-4-hydrogen') {
+          modelCooldownUntilMs[model] = Date.now() + 90 * 1000;
+        }
+
+        if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+          break;
+        }
         break;
       }
+    }
+    const { code } = sanitizeErrorMessage(lastError);
+    if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+      break;
     }
   }
 

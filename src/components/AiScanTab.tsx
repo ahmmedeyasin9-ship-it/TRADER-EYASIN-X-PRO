@@ -181,6 +181,43 @@ async function extractChartPixelMetrics(dataUrl: string): Promise<LocalChartPixe
   });
 }
 
+async function optimizeChartImageDataUrl(
+  dataUrl: string,
+  originalMime: string,
+): Promise<{ dataUrl: string; mimeType: string }> {
+  if (dataUrl.length < 900_000) {
+    return { dataUrl, mimeType: originalMime || 'image/png' };
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 1440;
+        const w = img.width || 1280;
+        const h = img.height || 720;
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        const targetW = Math.max(1, Math.round(w * scale));
+        const targetH = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ dataUrl, mimeType: originalMime || 'image/png' });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const compressed = canvas.toDataURL('image/jpeg', 0.88);
+        resolve({ dataUrl: compressed, mimeType: 'image/jpeg' });
+      } catch {
+        resolve({ dataUrl, mimeType: originalMime || 'image/png' });
+      }
+    };
+    img.onerror = () => resolve({ dataUrl, mimeType: originalMime || 'image/png' });
+    img.src = dataUrl;
+  });
+}
+
 export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
   const isPaid = Boolean(quota?.isPaid);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -216,11 +253,12 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
       setErrorMsg('Please select a PNG, JPEG, or WebP chart screenshot.');
       return;
     }
-    setMimeType(file.type || 'image/png');
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       if (typeof reader.result === 'string') {
-        setPreviewUrl(reader.result);
+        const optimized = await optimizeChartImageDataUrl(reader.result, file.type || 'image/png');
+        setMimeType(optimized.mimeType);
+        setPreviewUrl(optimized.dataUrl);
       }
     };
     reader.readAsDataURL(file);

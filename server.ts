@@ -147,7 +147,7 @@ function serializeDiagnostics(d: MarketAnalysisDiagnostics) {
 async function createServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '12mb' }));
 
   // Public system configuration & plans
   app.get('/api/config', (_req, res) => {
