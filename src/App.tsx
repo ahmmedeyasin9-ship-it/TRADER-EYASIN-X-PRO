@@ -449,6 +449,7 @@ export default function App() {
             onChangeLang={handleChangeLang}
             onOpenPlans={() => setPlansModalOpen(true)}
             onOpenAdmin={() => void handleOpenAdmin()}
+            onUserUpdated={(nextUser) => setUser(nextUser)}
             onSignalsUpdated={(nextSignals, nextStats) => {
               setSignals(nextSignals);
               setStats(nextStats);

@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { analyzeMarketCandles } from './analyzer.ts';
+import { analyzeMarketCandles, type MarketAnalysisDiagnostics } from './analyzer.ts';
 import { getScannerConfig } from './db.ts';
 import { fetchCandles, fetchMarkets, isNxeConfigured } from './nxeClient.ts';
 
@@ -38,6 +38,9 @@ export interface AiChartScanResult {
 
 export interface GeminiDiagnosticSnapshot {
   configured: boolean;
+  globalEnabled?: boolean;
+  poolSize?: number;
+  activePoolCount?: number;
   keyStatus: 'CONFIGURED' | 'MISSING' | 'PLACEHOLDER_OR_INVALID';
   primaryModel: 'gemini-3.5-flash-lite';
   fallbackModel: 'gemini-4-hydrogen';
@@ -58,29 +61,86 @@ const PLACEHOLDER_KEYS = new Set([
   'UNDEFINED',
 ]);
 
-function inspectGeminiApiKey(): {
-  apiKey: string | null;
-  keyStatus: GeminiDiagnosticSnapshot['keyStatus'];
-} {
-  const raw = (process.env.GEMINI_API_KEY || '').trim();
-  if (!raw) {
-    return { apiKey: null, keyStatus: 'MISSING' };
-  }
-  const upper = raw.toUpperCase();
+function isValidKeyCandidate(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const upper = trimmed.toUpperCase();
   if (
     PLACEHOLDER_KEYS.has(upper) ||
-    raw.startsWith('<') ||
-    raw.includes('YOUR_') ||
-    raw.includes('MY_GEMINI') ||
-    raw.length < 15
+    trimmed.startsWith('<') ||
+    trimmed.includes('YOUR_') ||
+    trimmed.includes('MY_GEMINI') ||
+    trimmed.length < 15
   ) {
-    return { apiKey: null, keyStatus: 'PLACEHOLDER_OR_INVALID' };
+    return false;
   }
-  return { apiKey: raw, keyStatus: 'CONFIGURED' };
+  return true;
+}
+
+const keyCooldownUntilMs = new Map<string, number>();
+
+function inspectGeminiKeyPool(): {
+  keys: string[];
+  hasAnyRawValue: boolean;
+  keyStatus: GeminiDiagnosticSnapshot['keyStatus'];
+} {
+  const candidates: string[] = [];
+  let hasAnyRawValue = false;
+
+  const pushRaw = (val: string | undefined) => {
+    if (!val) return;
+    const parts = val
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      hasAnyRawValue = true;
+      if (isValidKeyCandidate(part) && !candidates.includes(part)) {
+        candidates.push(part);
+      }
+    }
+  };
+
+  pushRaw(process.env.GEMINI_API_KEY);
+  pushRaw(process.env.GEMINI_API_KEYS);
+  for (let i = 1; i <= 10; i++) {
+    pushRaw(process.env[`GEMINI_API_KEY_${i}`]);
+  }
+
+  if (candidates.length === 0) {
+    return {
+      keys: [],
+      hasAnyRawValue,
+      keyStatus: hasAnyRawValue ? 'PLACEHOLDER_OR_INVALID' : 'MISSING',
+    };
+  }
+  return {
+    keys: candidates,
+    hasAnyRawValue,
+    keyStatus: 'CONFIGURED',
+  };
+}
+
+function getOrderedFailoverKeys(): {
+  orderedKeys: string[];
+  totalKeys: number;
+  healthyCount: number;
+  keyStatus: GeminiDiagnosticSnapshot['keyStatus'];
+} {
+  const { keys, keyStatus } = inspectGeminiKeyPool();
+  const now = Date.now();
+  const healthy = keys.filter((k) => now >= (keyCooldownUntilMs.get(k) || 0));
+  const cooled = keys.filter((k) => now < (keyCooldownUntilMs.get(k) || 0));
+  return {
+    orderedKeys: [...healthy, ...cooled],
+    totalKeys: keys.length,
+    healthyCount: healthy.length,
+    keyStatus,
+  };
 }
 
 export function isGeminiConfigured(): boolean {
-  return inspectGeminiApiKey().keyStatus === 'CONFIGURED';
+  return inspectGeminiKeyPool().keyStatus === 'CONFIGURED';
 }
 
 const lastGeminiDiagnostic: {
@@ -98,9 +158,13 @@ const lastGeminiDiagnostic: {
 };
 
 export function getGeminiDiagnostics(): GeminiDiagnosticSnapshot {
-  const { keyStatus } = inspectGeminiApiKey();
+  const { totalKeys, healthyCount, keyStatus } = getOrderedFailoverKeys();
+  const globalEnabled = getScannerConfig().gemini_enabled === 1;
   return {
     configured: keyStatus === 'CONFIGURED',
+    globalEnabled,
+    poolSize: totalKeys,
+    activePoolCount: healthyCount,
     keyStatus,
     primaryModel: 'gemini-3.5-flash-lite',
     fallbackModel: 'gemini-4-hydrogen',
@@ -580,6 +644,8 @@ async function invokeGeminiVisionChartScan(params: {
 export async function testGeminiConnection(): Promise<{
   ok: boolean;
   configured: boolean;
+  poolSize: number;
+  workingKeysCount: number;
   keyStatus: GeminiDiagnosticSnapshot['keyStatus'];
   model?: string;
   latencyMs?: number;
@@ -587,12 +653,12 @@ export async function testGeminiConnection(): Promise<{
   message: string;
   replyPreview?: string;
 }> {
-  const { apiKey, keyStatus } = inspectGeminiApiKey();
-  if (!apiKey) {
+  const { keys, keyStatus } = inspectGeminiKeyPool();
+  if (keys.length === 0) {
     const msg =
       keyStatus === 'PLACEHOLDER_OR_INVALID'
-        ? 'GEMINI_API_KEY is still set to a placeholder/invalid value. Set a real Gemini API key in Settings > Secrets or Render Environment.'
-        : 'GEMINI_API_KEY is missing. Add it in Settings > Secrets or Render Environment.';
+        ? 'GEMINI_API_KEY is still set to a placeholder/invalid value. Set real Gemini key(s) in Settings > Secrets or Render Env.'
+        : 'GEMINI_API_KEY is missing. Add primary/failover keys in Settings > Secrets or Render Env.';
     lastGeminiDiagnostic.lastCheckOk = false;
     lastGeminiDiagnostic.lastErrorCode = keyStatus;
     lastGeminiDiagnostic.lastErrorMessage = msg;
@@ -600,50 +666,84 @@ export async function testGeminiConnection(): Promise<{
     return {
       ok: false,
       configured: false,
+      poolSize: 0,
+      workingKeysCount: 0,
       keyStatus,
       errorCode: keyStatus,
       message: msg,
     };
   }
 
-  const ai = createGeminiClient(apiKey, 16000);
-  const models: SupportedVisionModel[] = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  let workingKeysCount = 0;
+  let firstSuccess: { keyIndex: number; model: string; latencyMs: number; reply: string } | null = null;
   let lastErr: unknown = null;
 
-  for (const model of models) {
-    const startedAt = Date.now();
-    try {
-      const interaction = await ai.interactions.create(
-        {
-          model,
-          input: 'Reply with ONLY the two words: GEMINI OK',
-          store: false,
-        },
-        { timeout: model === 'gemini-3.5-flash-lite' ? 15000 : 25000 },
-      );
-      const reply = (interaction.output_text || '').trim().slice(0, 80);
-      lastGeminiDiagnostic.lastCheckOk = true;
-      lastGeminiDiagnostic.lastModelUsed = model;
-      lastGeminiDiagnostic.lastErrorCode = null;
-      lastGeminiDiagnostic.lastErrorMessage = null;
-      lastGeminiDiagnostic.lastCheckedAt = Date.now();
-      return {
-        ok: true,
-        configured: true,
-        keyStatus,
-        model,
-        latencyMs: Date.now() - startedAt,
-        message: `Connected to ${model} (${Date.now() - startedAt}ms).`,
-        replyPreview: reply || 'OK',
-      };
-    } catch (err) {
-      lastErr = err;
-      const { code, message } = sanitizeErrorMessage(err);
-      console.error(`[Gemini Test] ${model} failed (${code}): ${message}`);
-      if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+  for (let idx = 0; idx < keys.length; idx++) {
+    const apiKey = keys[idx];
+    const ai = createGeminiClient(apiKey, 16000);
+    const models: SupportedVisionModel[] = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+
+    let keyPassed = false;
+    for (const model of models) {
+      const startedAt = Date.now();
+      try {
+        const interaction = await ai.interactions.create(
+          {
+            model,
+            input: 'Reply with ONLY the two words: GEMINI OK',
+            store: false,
+          },
+          { timeout: model === 'gemini-3.5-flash-lite' ? 15000 : 25000 },
+        );
+        const reply = (extractInteractionJsonText(interaction) || interaction.output_text || 'OK').trim().slice(0, 80);
+        keyCooldownUntilMs.delete(apiKey);
+        workingKeysCount++;
+        keyPassed = true;
+        if (!firstSuccess) {
+          firstSuccess = {
+            keyIndex: idx + 1,
+            model,
+            latencyMs: Date.now() - startedAt,
+            reply,
+          };
+        }
         break;
+      } catch (err) {
+        lastErr = err;
+        const { code, message } = sanitizeErrorMessage(err);
+        console.error(`[Gemini Test] Key #${idx + 1} ${model} failed (${code}): ${message}`);
+        if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+          keyCooldownUntilMs.set(apiKey, Date.now() + 10 * 60 * 1000);
+          break;
+        }
       }
     }
+    if (!keyPassed && lastErr && isQuotaError(lastErr)) {
+      keyCooldownUntilMs.set(apiKey, Date.now() + 90 * 1000);
+    }
+  }
+
+  if (firstSuccess) {
+    lastGeminiDiagnostic.lastCheckOk = true;
+    lastGeminiDiagnostic.lastModelUsed = firstSuccess.model;
+    lastGeminiDiagnostic.lastErrorCode = null;
+    lastGeminiDiagnostic.lastErrorMessage = null;
+    lastGeminiDiagnostic.lastCheckedAt = Date.now();
+    const poolSummary =
+      keys.length > 1
+        ? ` · Failover Pool: ${workingKeysCount}/${keys.length} Keys Active (Primary #${firstSuccess.keyIndex})`
+        : '';
+    return {
+      ok: true,
+      configured: true,
+      poolSize: keys.length,
+      workingKeysCount,
+      keyStatus,
+      model: firstSuccess.model,
+      latencyMs: firstSuccess.latencyMs,
+      message: `Connected to ${firstSuccess.model} (${firstSuccess.latencyMs}ms)${poolSummary}.`,
+      replyPreview: firstSuccess.reply,
+    };
   }
 
   const { code, message } = sanitizeErrorMessage(lastErr);
@@ -654,9 +754,11 @@ export async function testGeminiConnection(): Promise<{
   return {
     ok: false,
     configured: true,
+    poolSize: keys.length,
+    workingKeysCount: 0,
     keyStatus,
     errorCode: code,
-    message: `${code}: ${message}`,
+    message: `${code} (0/${keys.length} keys active): ${message}`,
   };
 }
 
@@ -664,6 +766,7 @@ export async function analyzeChartScreenshotWithFallback(params: {
   base64Data: string;
   mimeType: string;
   engineMode?: 'AUTO' | 'LOCAL';
+  geminiEnabled?: boolean;
   optionalSymbol?: string;
   optionalTfSec?: number;
   localMetrics?: LocalChartPixelMetrics;
@@ -673,18 +776,24 @@ export async function analyzeChartScreenshotWithFallback(params: {
     throw new Error('Uploaded image appears empty or invalid.');
   }
 
-  if (params.engineMode === 'LOCAL') {
+  const globalAllowed = getScannerConfig().gemini_enabled === 1;
+  const userAllowed = params.geminiEnabled !== false;
+  if (params.engineMode === 'LOCAL' || !globalAllowed || !userAllowed) {
     return runLocalChartAnalysis({
       base64Data: cleanBase64,
       optionalSymbol: params.optionalSymbol,
       optionalTfSec: params.optionalTfSec,
       localMetrics: params.localMetrics,
       geminiStatus: 'LOCAL_SELECTED',
+      fallbackNotice:
+        !globalAllowed || !userAllowed
+          ? 'Gemini AI is OFF in Settings — running Built-in 75-Strategy Local Engine.'
+          : undefined,
     });
   }
 
-  const { apiKey, keyStatus } = inspectGeminiApiKey();
-  if (!apiKey) {
+  const { orderedKeys, keyStatus } = getOrderedFailoverKeys();
+  if (orderedKeys.length === 0) {
     const notice =
       keyStatus === 'PLACEHOLDER_OR_INVALID'
         ? 'GEMINI_API_KEY is a placeholder/invalid string — update GEMINI_API_KEY in Secrets / Render env. Running Built-in Local Quant Engine.'
@@ -704,8 +813,6 @@ export async function analyzeChartScreenshotWithFallback(params: {
   }
 
   const allowedMime = normalizeImageMime(params.mimeType);
-  const ai = createGeminiClient(apiKey, 45000);
-
   const prompt = [
     'Analyze this short-term OTC & FX binary candlestick chart screenshot across multi-strategy price action pillars:',
     '1. Market Structure (HH/HL, LH/LL, BOS, CHoCH)',
@@ -728,46 +835,54 @@ export async function analyzeChartScreenshotWithFallback(params: {
     activeModels.length > 0 ? activeModels : ['gemini-3.5-flash-lite'];
 
   let lastError: unknown = null;
-  for (const model of modelsToTry) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const result = await invokeGeminiVisionChartScan({
-          ai,
-          model,
-          mimeType: allowedMime,
-          cleanBase64,
-          prompt,
-        });
-        modelCooldownUntilMs[model] = 0;
-        if (params.optionalSymbol && result.detectedPair === 'Detected Chart') {
-          result.detectedPair = params.optionalSymbol;
-        }
-        return result;
-      } catch (err) {
-        lastError = err;
-        const { code, message } = sanitizeErrorMessage(err);
-        console.error(`[Gemini AI Scan] ${model} attempt ${attempt + 1} failed (${code}): ${message}`);
+  for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
+    const apiKey = orderedKeys[keyIdx];
+    const ai = createGeminiClient(apiKey, 45000);
 
-        if (attempt === 0 && model === 'gemini-3.5-flash-lite' && isTransientError(err)) {
-          await new Promise((r) => setTimeout(r, 700));
-          continue;
-        }
+    for (const model of modelsToTry) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const result = await invokeGeminiVisionChartScan({
+            ai,
+            model,
+            mimeType: allowedMime,
+            cleanBase64,
+            prompt,
+          });
+          modelCooldownUntilMs[model] = 0;
+          keyCooldownUntilMs.delete(apiKey);
+          if (params.optionalSymbol && result.detectedPair === 'Detected Chart') {
+            result.detectedPair = params.optionalSymbol;
+          }
+          return result;
+        } catch (err) {
+          lastError = err;
+          const { code, message } = sanitizeErrorMessage(err);
+          console.error(`[Gemini AI Scan] Key #${keyIdx + 1} ${model} attempt ${attempt + 1} failed (${code}): ${message}`);
 
-        if (isQuotaError(err)) {
-          modelCooldownUntilMs[model] = Date.now() + (model === 'gemini-4-hydrogen' ? 2 * 60 * 1000 : 30 * 1000);
-        } else if (isTransientError(err) && model === 'gemini-4-hydrogen') {
-          modelCooldownUntilMs[model] = Date.now() + 90 * 1000;
-        }
+          if (attempt === 0 && model === 'gemini-3.5-flash-lite' && isTransientError(err)) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
 
-        if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+          if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+            keyCooldownUntilMs.set(apiKey, Date.now() + 10 * 60 * 1000);
+            break;
+          }
+          if (isQuotaError(err)) {
+            keyCooldownUntilMs.set(apiKey, Date.now() + 90 * 1000);
+            if (orderedKeys.length > 1) break;
+            modelCooldownUntilMs[model] = Date.now() + (model === 'gemini-4-hydrogen' ? 2 * 60 * 1000 : 30 * 1000);
+          } else if (isTransientError(err) && model === 'gemini-4-hydrogen') {
+            modelCooldownUntilMs[model] = Date.now() + 90 * 1000;
+          }
           break;
         }
+      }
+      const { code } = sanitizeErrorMessage(lastError);
+      if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN' || (orderedKeys.length > 1 && code === '429_QUOTA')) {
         break;
       }
-    }
-    const { code } = sanitizeErrorMessage(lastError);
-    if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
-      break;
     }
   }
 
@@ -786,4 +901,155 @@ export async function analyzeChartScreenshotWithFallback(params: {
     geminiStatus: failure.status,
     fallbackNotice: failure.notice,
   });
+}
+
+const LIVE_SIGNAL_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdict: {
+      type: 'string',
+      enum: ['CALL', 'PUT', 'NEUTRAL'],
+    },
+    agreeWithQuant: {
+      type: 'boolean',
+    },
+    confidenceDelta: {
+      type: 'integer',
+    },
+    keyInsight: {
+      type: 'string',
+    },
+  },
+  required: ['verdict', 'agreeWithQuant', 'confidenceDelta', 'keyInsight'],
+};
+
+export async function verifyLiveSignalWithGemini(
+  analysis: MarketAnalysisDiagnostics,
+  mode: 'AUTO' | 'MANUAL' | 'FUTURE' = 'AUTO',
+  options?: { geminiEnabled?: boolean },
+): Promise<{ usedGemini: boolean; model?: string; note?: string; contradicted?: boolean }> {
+  if (!analysis || analysis.direction === 'NEUTRAL') {
+    return { usedGemini: false };
+  }
+
+  const globalAllowed = getScannerConfig().gemini_enabled === 1;
+  const userAllowed = options?.geminiEnabled !== false;
+  if (!globalAllowed || !userAllowed) {
+    return { usedGemini: false };
+  }
+
+  const { orderedKeys } = getOrderedFailoverKeys();
+  if (orderedKeys.length === 0) {
+    return { usedGemini: false };
+  }
+
+  const now = Date.now();
+  const candidates: SupportedVisionModel[] = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+  const activeModels = candidates.filter((m) => now >= modelCooldownUntilMs[m]);
+  const modelsToTry: SupportedVisionModel[] =
+    activeModels.length > 0 ? activeModels : ['gemini-3.5-flash-lite'];
+
+  const recentCandles = analysis.candles.slice(-12).map((c, idx) => ({
+    i: idx + 1,
+    o: Number(c.open.toFixed(analysis.precision)),
+    h: Number(c.high.toFixed(analysis.precision)),
+    l: Number(c.low.toFixed(analysis.precision)),
+    c: Number(c.close.toFixed(analysis.precision)),
+  }));
+
+  const prompt = [
+    `Mode: ${mode} | Asset: ${analysis.name} (${analysis.marketType}) | TF: ${analysis.timeframeLabel.toUpperCase()} | Payout: ${analysis.payout}%`,
+    `Quant Signal: ${analysis.direction} | Score: ${analysis.score}/100 | Consensus: ${analysis.indicators.agreedStrategies}/${analysis.indicators.totalStrategies} (${analysis.indicators.consensusPct}%)`,
+    `Indicators: Trend=${analysis.indicators.trendBias}, MTF=${analysis.indicators.mtfTrend}, Structure=${analysis.indicators.marketStructure}, Pattern=${analysis.indicators.patternDetected}`,
+    `Oscillators: RSI14=${analysis.indicators.rsi14.toFixed(1)}, ADX14=${analysis.indicators.adx14.toFixed(1)}, MACD_Hist=${analysis.indicators.macdHist.toFixed(6)}, BB%B=${analysis.indicators.bbPercentB.toFixed(2)}, ATR_Ratio=${analysis.indicators.atrRatio.toFixed(2)}`,
+    `Levels: Support=${analysis.indicators.supportLevel?.toFixed(analysis.precision) ?? 'N/A'}, Resistance=${analysis.indicators.resistanceLevel?.toFixed(analysis.precision) ?? 'N/A'}, OTC_Trap=${analysis.indicators.otcTrapRisk}`,
+    `Last 12 OHLC Bars (oldest->newest): ${JSON.stringify(recentCandles)}`,
+    'Verify whether price action + OHLC sequence supports the Quant Signal. Give confidenceDelta (-5 to +5) and a concise <=68 char keyInsight.',
+  ].join('\n');
+
+  for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
+    const apiKey = orderedKeys[keyIdx];
+    const ai = createGeminiClient(apiKey, 10000);
+
+    for (const model of modelsToTry) {
+      try {
+        const interaction = await ai.interactions.create(
+          {
+            model,
+            system_instruction:
+              'You are a high-frequency FX/OTC quantitative AI validator. Respond ONLY with strict JSON matching the schema.',
+            input: prompt,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: LIVE_SIGNAL_SCHEMA,
+            },
+            store: false,
+          },
+          { timeout: model === 'gemini-3.5-flash-lite' ? 8500 : 10000 },
+        );
+
+        const text = extractInteractionJsonText(interaction);
+        if (!text) {
+          throw new Error(`Empty live verification output from ${model}`);
+        }
+
+        const parsed = JSON.parse(text) as {
+          verdict?: 'CALL' | 'PUT' | 'NEUTRAL';
+          agreeWithQuant?: boolean;
+          confidenceDelta?: number;
+          keyInsight?: string;
+        };
+
+        const verdict: 'CALL' | 'PUT' | 'NEUTRAL' =
+          parsed.verdict === 'CALL' || parsed.verdict === 'PUT' ? parsed.verdict : 'NEUTRAL';
+        const rawDelta = Number.isFinite(parsed.confidenceDelta) ? Number(parsed.confidenceDelta) : 0;
+        const clampedDelta = Math.max(-5, Math.min(5, Math.round(rawDelta)));
+        const aligned = verdict === analysis.direction && parsed.agreeWithQuant !== false;
+        const contradicted = verdict !== 'NEUTRAL' && verdict !== analysis.direction && parsed.agreeWithQuant === false;
+        const effectiveDelta = aligned ? Math.max(0, clampedDelta) : Math.min(0, clampedDelta || -3);
+
+        const cleanInsight = (parsed.keyInsight || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 72) || (aligned ? `Gemini confirms ${analysis.direction} momentum` : `Gemini caution: mixed candle follow-through`);
+
+        analysis.score = Math.max(10, Math.min(99, analysis.score + effectiveDelta));
+        analysis.indicators.geminiVerified = true;
+        analysis.indicators.geminiModel = model;
+        analysis.indicators.geminiVerdict = verdict;
+        analysis.indicators.geminiNote = cleanInsight;
+        analysis.supportingEvidence = [
+          `✨ Gemini AI (${verdict}): ${cleanInsight}`,
+          ...analysis.supportingEvidence,
+        ].slice(0, 8);
+
+        modelCooldownUntilMs[model] = 0;
+        keyCooldownUntilMs.delete(apiKey);
+        lastGeminiDiagnostic.lastCheckOk = true;
+        lastGeminiDiagnostic.lastModelUsed = model;
+        lastGeminiDiagnostic.lastErrorCode = null;
+        lastGeminiDiagnostic.lastErrorMessage = null;
+        lastGeminiDiagnostic.lastCheckedAt = Date.now();
+
+        return { usedGemini: true, model, note: cleanInsight, contradicted };
+      } catch (err) {
+        const { code, message } = sanitizeErrorMessage(err);
+        console.error(`[Gemini Live Signal] Key #${keyIdx + 1} ${model} failed (${code}): ${message}`);
+        if (code === '401_INVALID_KEY' || code === '403_FORBIDDEN') {
+          keyCooldownUntilMs.set(apiKey, Date.now() + 10 * 60 * 1000);
+          break;
+        }
+        if (isQuotaError(err)) {
+          keyCooldownUntilMs.set(apiKey, Date.now() + 90 * 1000);
+          if (orderedKeys.length > 1) break;
+          modelCooldownUntilMs[model] = Date.now() + (model === 'gemini-4-hydrogen' ? 2 * 60 * 1000 : 30 * 1000);
+        } else if (isTransientError(err) && model === 'gemini-4-hydrogen') {
+          modelCooldownUntilMs[model] = Date.now() + 90 * 1000;
+        }
+      }
+    }
+  }
+
+  return { usedGemini: false };
 }

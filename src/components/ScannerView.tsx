@@ -398,6 +398,14 @@ export function ScannerView({
                   <span className={selected.category === 'SURE_SHOT' ? 'text-cyan-300 font-semibold' : 'text-slate-300'}>
                     {selected.category === 'SURE_SHOT' ? 'SURE SHOT CATEGORY' : 'STANDARD CATEGORY'}
                   </span>
+                  {selected.indicators.geminiVerified && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-blue-300 font-semibold">
+                        GEMINI AI ({selected.indicators.geminiVerdict || 'VERIFIED'})
+                      </span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span>
                     {scanResult.signalRecord?.status ?? 'RECORDED'}
@@ -509,6 +517,15 @@ export function ScannerView({
                     <ScoreBar label="Support & Resistance" value={selected.breakdown.supportResistanceScore} max={20} />
                     <ScoreBar label="Volatility Quality" value={selected.breakdown.volatilityScore} max={15} />
                   </div>
+
+                  {selected.indicators.geminiVerified && selected.indicators.geminiNote && (
+                    <div className="rounded-lg bg-blue-500/10 border border-blue-500/30 px-3 py-2 text-xs text-blue-200">
+                      <span className="font-semibold text-blue-300">
+                        Gemini Live Co-Pilot ({selected.indicators.geminiVerdict || 'OK'}):
+                      </span>{' '}
+                      {selected.indicators.geminiNote}
+                    </div>
+                  )}
 
                   <div className="pt-3 border-t border-slate-800/80 space-y-2">
                     <div className="flex items-center justify-between gap-2">

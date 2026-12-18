@@ -337,7 +337,7 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
           <p className="text-[11px] text-slate-500 leading-relaxed">
             Opens Plans — choose Weekly ($7) or Monthly ($15) to unlock AI & Local Chart Scan.
             <br />
-            Live & Future 60-Strategy Signals already work without Gemini limits.
+            Live & Future 75-Strategy Signals already work without Gemini limits.
           </p>
         </section>
       </div>
@@ -389,7 +389,7 @@ export function AiScanTab({ quota, onOpenPlans, onScanComplete }: Props) {
         {markets.length > 0 && (
           <div className="space-y-1">
             <label className="text-[11px] text-slate-400 block">
-              Optional Pair Cross-Check (merges screenshot with live 60-strategy candles)
+              Optional Pair Cross-Check (merges screenshot with live 75-strategy candles)
             </label>
             <select
               value={optionalSymbol}

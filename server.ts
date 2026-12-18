@@ -41,6 +41,7 @@ import {
   setBotSetting,
   updateScannerConfig,
   updateSignalChannelSettings,
+  updateUserPreferences,
   upsertTelegramUser,
   type MembershipPlan,
 } from './server/db.ts';
@@ -60,6 +61,7 @@ import {
   getGeminiDiagnostics,
   isGeminiConfigured,
   testGeminiConnection,
+  verifyLiveSignalWithGemini,
 } from './server/aiChartScan.ts';
 import { getEconomicCalendar } from './server/newsService.ts';
 import {
@@ -298,6 +300,52 @@ async function createServer() {
     }
   });
 
+  // User Preferences (Gemini AI Engine ON/OFF, language, timeframe)
+  app.put('/api/user/preferences', requireUserAuth, (req, res) => {
+    try {
+      const userId = (req as express.Request & { authUserId: string }).authUserId;
+      const body = req.body || {};
+      const updated = updateUserPreferences(userId, {
+        preferred_lang: body.preferred_lang === 'bn' ? 'bn' : body.preferred_lang === 'en' ? 'en' : undefined,
+        preferred_tf: typeof body.preferred_tf === 'number' ? body.preferred_tf : undefined,
+        preferred_market_filter:
+          body.preferred_market_filter === 'OTC' || body.preferred_market_filter === 'REAL' || body.preferred_market_filter === 'ALL'
+            ? body.preferred_market_filter
+            : undefined,
+        preferred_mtg: typeof body.preferred_mtg === 'number' ? body.preferred_mtg : undefined,
+        gemini_enabled:
+          typeof body.gemini_enabled === 'boolean'
+            ? body.gemini_enabled
+              ? 1
+              : 0
+            : typeof body.gemini_enabled === 'number'
+              ? body.gemini_enabled
+              : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ ok: false, error: 'User not found' });
+        return;
+      }
+      res.json({
+        ok: true,
+        user: { ...updated, isAdmin: isBotOwner(updated.telegram_id) },
+        gemini: getGeminiDiagnostics(),
+      });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  // User-accessible AI Engine Connection Check (Never exposes any keys)
+  app.post('/api/user/gemini-test', requireUserAuth, async (_req, res) => {
+    try {
+      const result = await testGeminiConnection();
+      res.json({ ...result, gemini: getGeminiDiagnostics() });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
   // Live Market List (available OTC & Real pairs + payouts)
   app.get('/api/markets', requireUserAuth, async (_req, res) => {
     try {
@@ -393,10 +441,13 @@ async function createServer() {
         res.status(400).json({ ok: false, error: 'Chart screenshot image is required.' });
         return;
       }
+      const reqUser = getUserByTelegramId(userId);
+      const userGeminiEnabled = reqUser?.gemini_enabled === 1;
       const analysis = await analyzeChartScreenshotWithFallback({
         base64Data: imageBase64,
         mimeType,
         engineMode,
+        geminiEnabled: userGeminiEnabled,
         optionalSymbol,
         optionalTfSec,
         localMetrics,
@@ -520,15 +571,47 @@ async function createServer() {
           candles: [],
           candidates: analyses.slice(0, 15).map(serializeDiagnostics),
           reason:
-            'No market passed all 60-strategy, real-HTF, consensus, and OTC-algorithm quality gates right now.',
+            'No market passed all 75-strategy, real-HTF, consensus, and OTC-algorithm quality gates right now.',
+        });
+        return;
+      }
+
+      const autoUser = getUserByTelegramId(userId);
+      let selectedBest = best;
+      const aiCheck1 = await verifyLiveSignalWithGemini(selectedBest, 'AUTO', {
+        geminiEnabled: autoUser?.gemini_enabled === 1,
+      });
+      if (aiCheck1.contradicted && qualifiedList.length > 1) {
+        const backupCandidate = qualifiedList[1];
+        if (backupCandidate && backupCandidate.direction !== 'NEUTRAL') {
+          const aiCheck2 = await verifyLiveSignalWithGemini(backupCandidate, 'AUTO', {
+            geminiEnabled: autoUser?.gemini_enabled === 1,
+          });
+          if (!aiCheck2.contradicted) {
+            selectedBest = backupCandidate;
+          }
+        }
+      }
+
+      if (selectedBest.direction === 'NEUTRAL') {
+        res.json({
+          ok: true,
+          status: 'NO_VALID_SIGNAL',
+          scannedCount: analyses.length,
+          qualifiedCount: 0,
+          selectedSignal: null,
+          screenshotSvg: null,
+          candles: [],
+          candidates: analyses.slice(0, 15).map(serializeDiagnostics),
+          reason: 'No market passed all 75-strategy, real-HTF, consensus, and OTC-algorithm quality gates right now.',
         });
         return;
       }
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const latestTime = best.freshness.latestCandleTime || nowSec;
+      const latestTime = selectedBest.freshness.latestCandleTime || nowSec;
       const signalId = `SIG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const screenshotSvg = buildSignalScreenshot(best, signalId, nowSec);
+      const screenshotSvg = buildSignalScreenshot(selectedBest, signalId, nowSec);
 
       let signalRecord = null;
       if (recordTopSignal) {
@@ -536,23 +619,23 @@ async function createServer() {
           id: signalId,
           telegram_id: userId,
           mode: 'AUTO',
-          market_symbol: best.symbol,
-          market_name: best.name,
-          market_type: best.marketType,
-          direction: best.direction,
+          market_symbol: selectedBest.symbol,
+          market_name: selectedBest.name,
+          market_type: selectedBest.marketType,
+          direction: selectedBest.direction,
           timeframe_sec: tfSec,
-          timeframe_label: best.timeframeLabel,
-          reference_price: best.price,
-          precision: best.precision,
-          payout: best.payout,
-          score: best.score,
-          category: best.category,
+          timeframe_label: selectedBest.timeframeLabel,
+          reference_price: selectedBest.price,
+          precision: selectedBest.precision,
+          payout: selectedBest.payout,
+          score: selectedBest.score,
+          category: selectedBest.category,
           indicators_json: JSON.stringify({
-            breakdown: best.breakdown,
-            indicators: best.indicators,
-            supportingEvidence: best.supportingEvidence,
-            freshness: best.freshness,
-            completeness: best.completeness,
+            breakdown: selectedBest.breakdown,
+            indicators: selectedBest.indicators,
+            supportingEvidence: selectedBest.supportingEvidence,
+            freshness: selectedBest.freshness,
+            completeness: selectedBest.completeness,
           }),
           screenshot_svg: screenshotSvg,
           entry_candle_time: latestTime,
@@ -568,11 +651,11 @@ async function createServer() {
         status: 'SIGNAL_FOUND',
         scannedCount: analyses.length,
         qualifiedCount: qualifiedList.length,
-        selectedSignal: serializeDiagnostics(best),
+        selectedSignal: serializeDiagnostics(selectedBest),
         screenshotSvg,
-        candles: best.candles,
-        ema9Series: best.ema9Series,
-        ema21Series: best.ema21Series,
+        candles: selectedBest.candles,
+        ema9Series: selectedBest.ema9Series,
+        ema21Series: selectedBest.ema21Series,
         signalRecord,
         quota: userRow ? getUserDailyQuota(userRow) : undefined,
         candidates: analyses.slice(0, 15).map(serializeDiagnostics),
@@ -637,6 +720,9 @@ async function createServer() {
         });
         return;
       }
+
+      const manualUser = getUserByTelegramId(userId);
+      await verifyLiveSignalWithGemini(analysis, 'MANUAL', { geminiEnabled: manualUser?.gemini_enabled === 1 });
 
       const latestTime = analysis.freshness.latestCandleTime || nowSec;
       let signalRecord = null;
@@ -778,6 +864,9 @@ async function createServer() {
         });
         return;
       }
+
+      const futureUser = getUserByTelegramId(userId);
+      await verifyLiveSignalWithGemini(best, 'FUTURE', { geminiEnabled: futureUser?.gemini_enabled === 1 });
 
       const nowSec = Math.floor(Date.now() / 1000);
       const nextCandleEntry = (best.freshness.latestCandleTime || nowSec) + tfSec;

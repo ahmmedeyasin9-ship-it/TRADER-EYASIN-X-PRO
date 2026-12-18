@@ -30,6 +30,7 @@ export interface UserRow {
   preferred_tf?: number | null;
   preferred_market_filter?: string | null;
   preferred_mtg?: number | null;
+  gemini_enabled?: number | null;
 }
 
 export interface PaymentRecordRow {
@@ -112,6 +113,7 @@ export interface ScannerConfigRow {
   allow_mtg1: number;
   otc_strict_mode: number;
   loss_cooldown_min: number;
+  gemini_enabled: number;
   payment_gateway_mode: string;
   updated_at: number;
 }
@@ -293,6 +295,9 @@ if (!userColNames.has('preferred_mtg')) {
 if (!userColNames.has('ai_scans_count')) {
   db.exec('ALTER TABLE users ADD COLUMN ai_scans_count INTEGER NOT NULL DEFAULT 0');
 }
+if (!userColNames.has('gemini_enabled')) {
+  db.exec('ALTER TABLE users ADD COLUMN gemini_enabled INTEGER NOT NULL DEFAULT 0');
+}
 
 const signalCols = db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>;
 const signalColNames = new Set(signalCols.map((c) => c.name));
@@ -326,6 +331,9 @@ if (!scannerCfgColNames.has('otc_strict_mode')) {
 if (!scannerCfgColNames.has('loss_cooldown_min')) {
   db.exec('ALTER TABLE scanner_config ADD COLUMN loss_cooldown_min INTEGER NOT NULL DEFAULT 12');
 }
+if (!scannerCfgColNames.has('gemini_enabled')) {
+  db.exec('ALTER TABLE scanner_config ADD COLUMN gemini_enabled INTEGER NOT NULL DEFAULT 1');
+}
 
 const channel1mMigrated = db
   .prepare("SELECT value FROM bot_settings WHERE key = 'channel_default_1m_v1'")
@@ -350,19 +358,29 @@ if (!existingConfig) {
   db.prepare(`
     INSERT INTO scanner_config (
       id, min_score, sure_shot_min_score, min_payout, min_candles,
-      max_staleness_multiplier, allow_mtg1, otc_strict_mode, loss_cooldown_min, payment_gateway_mode, updated_at
-    ) VALUES (1, 72, 85, 60, 50, 2.5, 1, 1, 12, 'MANUAL_ADMIN', ?)
+      max_staleness_multiplier, allow_mtg1, otc_strict_mode, loss_cooldown_min, gemini_enabled, payment_gateway_mode, updated_at
+    ) VALUES (1, 78, 86, 78, 50, 2.5, 1, 1, 15, 1, 'MANUAL_ADMIN', ?)
   `).run(Date.now());
 }
 
-const payoutBelow80Migrated = db
-  .prepare("SELECT value FROM bot_settings WHERE key = 'scanner_payout_60_v1'")
+const highAccuracyMigrated = db
+  .prepare("SELECT value FROM bot_settings WHERE key = 'high_accuracy_preset_v1'")
   .get() as { value: string } | undefined;
-if (!payoutBelow80Migrated) {
-  db.prepare('UPDATE scanner_config SET min_payout = 60 WHERE id = 1 AND min_payout > 60').run();
+if (!highAccuracyMigrated) {
+  db.prepare(`
+    UPDATE scanner_config
+    SET min_score = CASE WHEN min_score < 78 THEN 78 ELSE min_score END,
+        sure_shot_min_score = CASE WHEN sure_shot_min_score < 86 THEN 86 ELSE sure_shot_min_score END,
+        min_payout = CASE WHEN min_payout < 78 THEN 78 ELSE min_payout END,
+        otc_strict_mode = 1,
+        allow_mtg1 = 1,
+        loss_cooldown_min = CASE WHEN loss_cooldown_min < 15 THEN 15 ELSE loss_cooldown_min END,
+        updated_at = ?
+    WHERE id = 1
+  `).run(Date.now());
   db.prepare(`
     INSERT INTO bot_settings (key, value, updated_at)
-    VALUES ('scanner_payout_60_v1', '1', ?)
+    VALUES ('high_accuracy_preset_v1', '1', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(Date.now());
 }
@@ -450,6 +468,7 @@ export function getScannerConfig(): ScannerConfigRow {
   const plain = toPlain<ScannerConfigRow>(row);
   if (typeof plain.otc_strict_mode !== 'number') plain.otc_strict_mode = 1;
   if (typeof plain.loss_cooldown_min !== 'number') plain.loss_cooldown_min = 12;
+  if (typeof plain.gemini_enabled !== 'number') plain.gemini_enabled = 1;
   return plain;
 }
 
@@ -464,6 +483,7 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
     allow_mtg1: typeof patch.allow_mtg1 === 'number' ? (patch.allow_mtg1 ? 1 : 0) : current.allow_mtg1,
     otc_strict_mode: typeof patch.otc_strict_mode === 'number' ? (patch.otc_strict_mode ? 1 : 0) : current.otc_strict_mode,
     loss_cooldown_min: typeof patch.loss_cooldown_min === 'number' ? Math.max(0, Math.min(60, Math.round(patch.loss_cooldown_min))) : current.loss_cooldown_min,
+    gemini_enabled: typeof patch.gemini_enabled === 'number' ? (patch.gemini_enabled ? 1 : 0) : current.gemini_enabled,
     payment_gateway_mode: typeof patch.payment_gateway_mode === 'string' ? patch.payment_gateway_mode.slice(0, 40) : current.payment_gateway_mode,
     updated_at: Date.now(),
   };
@@ -472,7 +492,7 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
     UPDATE scanner_config
     SET min_score = ?, sure_shot_min_score = ?, min_payout = ?, min_candles = ?,
         max_staleness_multiplier = ?, allow_mtg1 = ?, otc_strict_mode = ?, loss_cooldown_min = ?,
-        payment_gateway_mode = ?, updated_at = ?
+        gemini_enabled = ?, payment_gateway_mode = ?, updated_at = ?
     WHERE id = 1
   `).run(
     next.min_score,
@@ -483,6 +503,7 @@ export function updateScannerConfig(patch: Partial<Omit<ScannerConfigRow, 'id' |
     next.allow_mtg1,
     next.otc_strict_mode,
     next.loss_cooldown_min,
+    next.gemini_enabled,
     next.payment_gateway_mode,
     next.updated_at,
   );
@@ -565,6 +586,7 @@ export function updateUserPreferences(
     preferred_tf?: number;
     preferred_market_filter?: 'ALL' | 'OTC' | 'REAL';
     preferred_mtg?: number;
+    gemini_enabled?: number;
   },
 ): UserRow | null {
   const existing = getUserByTelegramId(telegramId);
@@ -582,12 +604,18 @@ export function updateUserPreferences(
         ? 1
         : 0
       : existing.preferred_mtg ?? 1;
+  const nextGemini =
+    typeof prefs.gemini_enabled === 'number'
+      ? prefs.gemini_enabled
+        ? 1
+        : 0
+      : existing.gemini_enabled ?? 0;
 
   db.prepare(`
     UPDATE users
-    SET preferred_lang = ?, preferred_tf = ?, preferred_market_filter = ?, preferred_mtg = ?
+    SET preferred_lang = ?, preferred_tf = ?, preferred_market_filter = ?, preferred_mtg = ?, gemini_enabled = ?
     WHERE telegram_id = ?
-  `).run(nextLang, nextTf, nextFilter, nextMtg, telegramId);
+  `).run(nextLang, nextTf, nextFilter, nextMtg, nextGemini, telegramId);
 
   return getUserByTelegramId(telegramId);
 }

@@ -141,6 +141,60 @@ export const api = {
       quota?: DailySignalQuota;
     }>('/api/profile'),
 
+  updateUserPreferences: (patch: {
+    gemini_enabled?: boolean | number;
+    preferred_lang?: 'en' | 'bn';
+    preferred_tf?: number;
+    preferred_market_filter?: 'ALL' | 'OTC' | 'REAL';
+    preferred_mtg?: number;
+  }) =>
+    requestJson<{
+      ok: true;
+      user: UserProfile;
+      gemini?: GeminiDiagnosticSnapshot;
+    }>('/api/user/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  userTestGemini: async () => {
+    const headers = new Headers();
+    if (userBearerToken) {
+      headers.set('Authorization', `Bearer ${userBearerToken}`);
+    }
+    const res = await fetch('/api/user/gemini-test', { method: 'POST', headers });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      configured?: boolean;
+      poolSize?: number;
+      workingKeysCount?: number;
+      keyStatus?: GeminiDiagnosticSnapshot['keyStatus'];
+      model?: string;
+      latencyMs?: number;
+      errorCode?: string;
+      error?: string;
+      message?: string;
+      replyPreview?: string;
+      gemini?: GeminiDiagnosticSnapshot;
+    };
+    if (!res.ok) {
+      throw new ApiError(data.error || data.message || `Request failed (${res.status})`, res.status);
+    }
+    return {
+      ok: Boolean(data.ok),
+      configured: Boolean(data.configured),
+      poolSize: data.poolSize ?? data.gemini?.poolSize ?? 0,
+      workingKeysCount: data.workingKeysCount ?? data.gemini?.activePoolCount ?? 0,
+      keyStatus: data.keyStatus || 'MISSING',
+      model: data.model,
+      latencyMs: data.latencyMs,
+      errorCode: data.errorCode,
+      message: data.message || data.error || 'Gemini connection check finished.',
+      replyPreview: data.replyPreview,
+      gemini: data.gemini,
+    };
+  },
+
   getMarkets: () =>
     requestJson<{ ok: true; activeAsset: string | null; markets: MarketInfo[] }>('/api/markets'),
 
@@ -302,6 +356,8 @@ export const api = {
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       configured?: boolean;
+      poolSize?: number;
+      workingKeysCount?: number;
       keyStatus?: GeminiDiagnosticSnapshot['keyStatus'];
       model?: string;
       latencyMs?: number;
@@ -317,6 +373,8 @@ export const api = {
     return {
       ok: Boolean(data.ok),
       configured: Boolean(data.configured),
+      poolSize: data.poolSize ?? data.gemini?.poolSize ?? 0,
+      workingKeysCount: data.workingKeysCount ?? data.gemini?.activePoolCount ?? 0,
       keyStatus: data.keyStatus || 'MISSING',
       model: data.model,
       latencyMs: data.latencyMs,

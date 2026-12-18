@@ -22,6 +22,11 @@ export interface UserProfile {
   membership_status: MembershipStatus;
   membership_expires_at: number | null;
   suspended_reason: string | null;
+  preferred_lang?: string | null;
+  preferred_tf?: number | null;
+  preferred_market_filter?: string | null;
+  preferred_mtg?: number | null;
+  gemini_enabled?: number | null;
   isAdmin?: boolean;
 }
 
@@ -172,6 +177,10 @@ export interface MarketDiagnostics {
     selfAuditWinRate?: number | null;
     otcTrapRisk?: 'LOW' | 'MEDIUM' | 'HIGH';
     mtfConfirmed?: boolean;
+    geminiVerified?: boolean;
+    geminiModel?: string;
+    geminiVerdict?: 'CALL' | 'PUT' | 'NEUTRAL';
+    geminiNote?: string;
   };
   strategyMatrix?: Array<{
     id: string;
@@ -307,6 +316,9 @@ export interface AiChartScanResult {
 
 export interface GeminiDiagnosticSnapshot {
   configured: boolean;
+  globalEnabled?: boolean;
+  poolSize?: number;
+  activePoolCount?: number;
   keyStatus: 'CONFIGURED' | 'MISSING' | 'PLACEHOLDER_OR_INVALID';
   primaryModel: string;
   fallbackModel: string;
@@ -401,6 +413,7 @@ export interface ScannerConfigFull {
   allow_mtg1: number;
   otc_strict_mode: number;
   loss_cooldown_min: number;
+  gemini_enabled?: number;
   payment_gateway_mode: string;
   updated_at: number;
 }

@@ -31,7 +31,7 @@ interface Props {
 const STEP_LABELS = ['Market', 'Direction', 'Confirm', 'Ready'] as const;
 const STEP_STATUS_LINES = [
   'Reading 150-bar live candles...',
-  'Running 60-strategy & quant confluence...',
+  'Running 75-strategy & quant confluence...',
   'Verifying Real HTF & OTC algo guards...',
   'Locking high-accuracy entry setup...',
 ];
@@ -463,11 +463,19 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
       {/* Signal Ready Result Card (00:30–00:32) */}
       {activeSignal && !analysing && (
         <section className="rounded-2xl border border-slate-800 bg-[#0E1627] p-4 space-y-3.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-semibold text-slate-100">{activeSignal.name}</span>
-            <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
-              Signal ready
-            </span>
+            <div className="flex items-center gap-1.5">
+              {activeSignal.indicators.geminiVerified && (
+                <span className="px-2 py-0.5 rounded-full bg-blue-500/15 border border-blue-400/35 text-[10px] font-semibold text-blue-300 flex items-center gap-1">
+                  <Sparkles className="w-2.5 h-2.5" />
+                  <span>Gemini AI</span>
+                </span>
+              )}
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
+                Signal ready
+              </span>
+            </div>
           </div>
 
           {/* Big CALL / PUT Banner */}
@@ -564,9 +572,9 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
                   </div>
                   {typeof activeSignal.indicators.consensusPct === 'number' && (
                     <div className="flex items-center justify-between">
-                      <span className="text-slate-400">60-Strategy Consensus</span>
+                      <span className="text-slate-400">75-Strategy Consensus</span>
                       <span className="font-mono font-semibold text-emerald-300 tabular-nums">
-                        {activeSignal.indicators.agreedStrategies}/{activeSignal.indicators.totalStrategies || 60} ({activeSignal.indicators.consensusPct}%)
+                        {activeSignal.indicators.agreedStrategies}/{activeSignal.indicators.totalStrategies || 75} ({activeSignal.indicators.consensusPct}%)
                       </span>
                     </div>
                   )}
@@ -576,6 +584,14 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
                       <span className="font-mono text-slate-200 tabular-nums">
                         {activeSignal.indicators.mtfConfirmed ? 'Real HTF' : 'Synth HTF'} · CHOP {activeSignal.indicators.choppinessIndex} · {activeSignal.indicators.otcTrapRisk || 'LOW'} Risk
                       </span>
+                    </div>
+                  )}
+                  {activeSignal.indicators.geminiVerified && activeSignal.indicators.geminiNote && (
+                    <div className="rounded-lg bg-blue-500/10 border border-blue-500/25 px-2.5 py-2 flex items-start justify-between gap-2">
+                      <span className="text-blue-300 font-semibold shrink-0">
+                        Gemini ({activeSignal.indicators.geminiVerdict || 'OK'})
+                      </span>
+                      <span className="text-slate-200 text-right">{activeSignal.indicators.geminiNote}</span>
                     </div>
                   )}
                 </div>

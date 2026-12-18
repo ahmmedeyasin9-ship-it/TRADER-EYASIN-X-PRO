@@ -8,12 +8,19 @@ import {
   Send,
   Shield,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { AppLang } from '../i18n';
-import type { DailySignalQuota, SignalRecord, UserProfile, UserStats } from '../types';
+import type {
+  DailySignalQuota,
+  GeminiDiagnosticSnapshot,
+  SignalRecord,
+  UserProfile,
+  UserStats,
+} from '../types';
 import { ScreenshotViewer } from './ScreenshotViewer';
 
 interface Props {
@@ -25,6 +32,7 @@ interface Props {
   onChangeLang: (lang: AppLang) => void;
   onOpenPlans: () => void;
   onOpenAdmin: () => void;
+  onUserUpdated?: (user: UserProfile) => void;
   onSignalsUpdated: (signals: SignalRecord[], stats: UserStats) => void;
 }
 
@@ -39,12 +47,19 @@ export function ProfileTab({
   onChangeLang,
   onOpenPlans,
   onOpenAdmin,
+  onUserUpdated,
   onSignalsUpdated,
 }: Props) {
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('ALL');
   const [clearing, setClearing] = useState<boolean>(false);
   const [verifying, setVerifying] = useState<boolean>(false);
   const [selectedSignal, setSelectedSignal] = useState<SignalRecord | null>(null);
+  const [savingAiMode, setSavingAiMode] = useState<boolean>(false);
+  const [testingAi, setTestingAi] = useState<boolean>(false);
+  const [aiStatusMsg, setAiStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [aiDiag, setAiDiag] = useState<GeminiDiagnosticSnapshot | null>(null);
+
+  const geminiEnabled = user.gemini_enabled === 1;
 
   const isPaid = Boolean(quota?.isPaid);
   const winPct = stats.accuracyPct ?? 0;
@@ -79,6 +94,49 @@ export function ProfileTab({
       onSignalsUpdated(res.signals, res.stats);
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleToggleGemini = async (enable: boolean) => {
+    setSavingAiMode(true);
+    setAiStatusMsg(null);
+    try {
+      const res = await api.updateUserPreferences({ gemini_enabled: enable });
+      onUserUpdated?.(res.user);
+      if (res.gemini) setAiDiag(res.gemini);
+      setAiStatusMsg({
+        ok: true,
+        text: enable
+          ? 'Gemini AI + 75-Strategy Engine enabled for your Live & Chart scans.'
+          : 'Gemini AI turned OFF — strictly using 75-Strategy Local Engine.',
+      });
+    } catch (err) {
+      setAiStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to update AI setting.',
+      });
+    } finally {
+      setSavingAiMode(false);
+    }
+  };
+
+  const handleTestAiConnection = async () => {
+    setTestingAi(true);
+    setAiStatusMsg(null);
+    try {
+      const res = await api.userTestGemini();
+      if (res.gemini) setAiDiag(res.gemini);
+      setAiStatusMsg({
+        ok: res.ok,
+        text: res.message,
+      });
+    } catch (err) {
+      setAiStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Connection test failed.',
+      });
+    } finally {
+      setTestingAi(false);
     }
   };
 
@@ -294,6 +352,95 @@ export function ProfileTab({
             </div>
           ))}
         </div>
+      </section>
+
+      {/* AI Engine System Settings (Local Only vs Gemini + Multi-Key Failover Pool) */}
+      <section className="rounded-2xl border border-slate-800 bg-[#0E1627] p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className={`w-4 h-4 ${geminiEnabled ? 'text-blue-400' : 'text-slate-400'}`} />
+            <div>
+              <div className="text-[11px] font-bold tracking-wider text-slate-300 uppercase">
+                AI ENGINE SETTINGS
+              </div>
+              <div className="text-[11px] text-slate-400">
+                {geminiEnabled
+                  ? 'Gemini AI Co-Pilot + 75-Strategy Local Engine (ON)'
+                  : 'Local 75-Strategy Quant Engine Only (Gemini OFF)'}
+              </div>
+            </div>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold ${
+              geminiEnabled
+                ? 'bg-blue-500/15 border border-blue-500/35 text-blue-300'
+                : 'bg-slate-800 border border-slate-700 text-slate-300'
+            }`}
+          >
+            {geminiEnabled ? 'GEMINI ON' : 'LOCAL ONLY'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#070D19] border border-slate-800">
+          <button
+            type="button"
+            disabled={savingAiMode}
+            onClick={() => void handleToggleGemini(false)}
+            className={`min-h-[38px] px-2.5 rounded-lg text-xs font-semibold transition-colors ${
+              !geminiEnabled
+                ? 'bg-slate-800 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Local Only (OFF)
+          </button>
+          <button
+            type="button"
+            disabled={savingAiMode}
+            onClick={() => void handleToggleGemini(true)}
+            className={`min-h-[38px] px-2.5 rounded-lg text-xs font-semibold transition-colors ${
+              geminiEnabled
+                ? 'bg-blue-600 text-white shadow'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Gemini AI + Local (ON)
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="text-[11px] font-mono text-slate-400">
+            Failover Pool:{' '}
+            <span className="text-slate-200 font-semibold">
+              {aiDiag ? `${aiDiag.activePoolCount ?? 0}/${aiDiag.poolSize ?? 0} Active` : 'Server-Managed'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={testingAi}
+            onClick={() => void handleTestAiConnection()}
+            className="min-h-[34px] px-3 rounded-lg bg-[#070D19] border border-blue-500/35 hover:border-blue-400 text-blue-300 text-[11px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${testingAi ? 'animate-spin' : ''}`} />
+            <span>{testingAi ? 'Testing...' : 'Test AI Connection'}</span>
+          </button>
+        </div>
+
+        {aiStatusMsg && (
+          <div
+            className={`rounded-xl border px-3 py-2 text-[11px] leading-relaxed ${
+              aiStatusMsg.ok
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            {aiStatusMsg.text}
+          </div>
+        )}
+
+        <p className="text-[10px] text-slate-500 leading-relaxed">
+          When OFF, Live Scanner, Future Signals &amp; Chart Scan strictly run local 75-strategy analysis without calling Gemini. Failover keys are managed securely via server environment variables.
+        </p>
       </section>
 
       {/* Account Controls Row */}

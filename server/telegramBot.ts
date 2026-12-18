@@ -55,7 +55,7 @@ import {
   type UserRow,
 } from './db.ts';
 import { claimAdminPasscode, getAdminClaimStatus, verifyAdminPasscode } from './auth.ts';
-import { analyzeChartScreenshotWithFallback } from './aiChartScan.ts';
+import { analyzeChartScreenshotWithFallback, verifyLiveSignalWithGemini } from './aiChartScan.ts';
 import { fetchCandles, fetchMarkets, fetchMultiCandles, isNxeConfigured } from './nxeClient.ts';
 import {
   analyzeMarketCandles,
@@ -1305,6 +1305,7 @@ async function sendSettingsMenu(chatId: number, user: UserRow, editMessageId?: n
   const tf = user.preferred_tf || 60;
   const filter = user.preferred_market_filter || 'ALL';
   const mtg = (user.preferred_mtg ?? 1) === 1 ? 1 : 0;
+  const geminiOn = user.gemini_enabled === 1;
   const map = getEmojiMap();
   const settingsIcon = ce('settings', '⚙️', map);
   const shieldIcon = ce('shield', '🛡', map);
@@ -1322,6 +1323,7 @@ async function sendSettingsMenu(chatId: number, user: UserRow, editMessageId?: n
           `${clockIcon} <b>টাইমফ্রেম :</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
           `📊 <b>মার্কেট ফিল্টার :</b> <code>${escapeHtml(filter)}</code>`,
           `${shieldIcon} <b>𝐌𝐓𝐆 মোড :</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
+          `✨ <b>𝐀𝐈 ইঞ্জিন :</b> <code>${geminiOn ? 'Gemini AI + Local (ON)' : 'Local 75-Strategy (OFF)'}</code>`,
           ...(isOwner ? [`✨ <b>𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢 :</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} টি সেট করা</code>`] : []),
           '━━━━━━━━━━━━━━━',
           `${devLine}</blockquote>`,
@@ -1335,6 +1337,7 @@ async function sendSettingsMenu(chatId: number, user: UserRow, editMessageId?: n
           `${clockIcon} <b>𝐓𝐢𝐦𝐞𝐟𝐫𝐚𝐦𝐞 :</b> <code>${escapeHtml(formatTimeframeLabel(tf).toUpperCase())}</code>`,
           `📊 <b>𝐌𝐚𝐫𝐤𝐞𝐭 𝐅𝐢𝐥𝐭𝐞𝐫 :</b> <code>${escapeHtml(filter)}</code>`,
           `${shieldIcon} <b>𝐌𝐓𝐆 𝐌𝐨𝐝𝐞 :</b> <code>${mtg === 1 ? '1-Step MTG' : 'No MTG'}</code>`,
+          `✨ <b>𝐀𝐈 𝐄𝐧𝐠𝐢𝐧𝐞 :</b> <code>${geminiOn ? 'Gemini AI + Local (ON)' : 'Local 75-Strategy (OFF)'}</code>`,
           ...(isOwner ? [`✨ <b>𝐏𝐫𝐞𝐦𝐢𝐮𝐦 𝐄𝐦𝐨𝐣𝐢𝐬 :</b> <code>${customCount}/${BOT_EMOJI_SLOTS.length} active</code>`] : []),
           '━━━━━━━━━━━━━━━',
           `${devLine}</blockquote>`,
@@ -1361,6 +1364,10 @@ async function sendSettingsMenu(chatId: number, user: UserRow, editMessageId?: n
     [
       { text: mtg === 1 ? '✓ 𝟏-𝐒𝐭𝐞𝐩 𝐌𝐓𝐆' : '𝟏-𝐒𝐭𝐞𝐩 𝐌𝐓𝐆', callback_data: 'SET_MTG:1', style: mtg === 1 ? 'success' : 'primary' },
       { text: mtg === 0 ? '✓ 𝐍𝐨 𝐌𝐓𝐆' : '𝐍𝐨 𝐌𝐓𝐆', callback_data: 'SET_MTG:0', style: mtg === 0 ? 'success' : 'primary' },
+    ],
+    [
+      { text: geminiOn ? '✓ ✨ 𝐆𝐞𝐦𝐢𝐧𝐢 𝐀𝐈 (𝐎𝐍)' : '✨ 𝐆𝐞𝐦𝐢𝐧𝐢 𝐀𝐈 (𝐎𝐍)', callback_data: 'SET_GEMINI:1', style: geminiOn ? 'success' : 'primary' },
+      { text: !geminiOn ? '✓ ⚙️ 𝐋𝐨𝐜𝐚𝐥 𝐎𝐧𝐥𝐲' : '⚙️ 𝐋𝐨𝐜𝐚𝐥 𝐎𝐧𝐥𝐲', callback_data: 'SET_GEMINI:0', style: !geminiOn ? 'success' : 'primary' },
     ],
   ];
 
@@ -1592,13 +1599,16 @@ function formatCompactAnalysisNote(best: MarketAnalysisDiagnostics, includeStrat
   if (includeStrategies) {
     parts.push(`${best.indicators.agreedStrategies}/${best.indicators.totalStrategies} (${best.indicators.consensusPct}%)`);
   }
+  if (best.indicators.geminiVerified) {
+    parts.push(`Gemini ${best.indicators.geminiVerdict || 'OK'}`);
+  }
   const pattern = (best.indicators.patternDetected || 'Price Action').replace(/\s+Candles?/i, '');
   parts.push(pattern);
   parts.push(`ADX ${best.indicators.adx14.toFixed(0)}`);
   parts.push(`RSI ${best.indicators.rsi14.toFixed(0)}`);
   parts.push(`MTF ${best.indicators.mtfTrend}`);
   const out = parts.join(' · ');
-  return out.length > 74 ? `${out.slice(0, 71).trim()}…` : out;
+  return out.length > 78 ? `${out.slice(0, 75).trim()}…` : out;
 }
 
 function buildSignalCaption(params: {
@@ -1680,6 +1690,8 @@ async function deliverQualifiedSignal(params: {
   const { chatId, user, best, mode, tfSec, higherTf, againCallback } = params;
   const lang: 'en' | 'bn' = user.preferred_lang === 'bn' ? 'bn' : 'en';
   if (best.direction === 'NEUTRAL') return;
+
+  await verifyLiveSignalWithGemini(best, mode, { geminiEnabled: user.gemini_enabled === 1 });
 
   const nowSec = Math.floor(Date.now() / 1000);
   const latestTime = best.freshness.latestCandleTime || nowSec;
@@ -2372,6 +2384,10 @@ async function handlePairInsight(
     cooldownLossAtMs: recentLossMap.get(symbol),
   });
 
+  if (analysis.direction !== 'NEUTRAL') {
+    await verifyLiveSignalWithGemini(analysis, 'MANUAL', { geminiEnabled: user.gemini_enabled === 1 });
+  }
+
   const caption = [
     `<b>${ce('pair', '🎯', map)} 𝐏𝐀𝐈𝐑 𝐈𝐍𝐒𝐈𝐆𝐇𝐓 — ${escapeHtml(analysis.name)}</b>`,
     `${ce('volatility', '📊', map)} <b>𝐒𝐢𝐠𝐧𝐚𝐥 :</b> <code>${analysis.direction}</code> · <code>${analysis.score}/100</code>`,
@@ -2933,7 +2949,7 @@ async function sendAdminScannerConfig(chatId: number, user: UserRow, editMessage
   const cfg = getScannerConfig();
 
   const text = [
-    `<blockquote><b>⚙️ ${lang === 'bn' ? 'স্ক্যানার কোয়ালিটি রুলস (60-Strategy)' : 'Scanner Quality Rules (60-Strategy)'}</b>`,
+    `<blockquote><b>⚙️ ${lang === 'bn' ? 'স্ক্যানার কোয়ালিটি রুলস (75-Strategy)' : 'Scanner Quality Rules (75-Strategy)'}</b>`,
     `🎯 <b>Min Score:</b> <code>${cfg.min_score}/100</code> · <b>Sure Shot:</b> <code>${cfg.sure_shot_min_score}/100</code>`,
     `💰 <b>Min Payout:</b> <code>${cfg.min_payout}%</code> · <b>MTG 1:</b> <code>${cfg.allow_mtg1 ? 'ON' : 'OFF'}</code>`,
     `🛡️ <b>OTC Strict Algo:</b> <code>${cfg.otc_strict_mode ? 'ON' : 'OFF'}</code> · <b>Loss Cooldown:</b> <code>${cfg.loss_cooldown_min}m</code></blockquote>`,
@@ -3073,6 +3089,10 @@ async function deliverChannelSignal(
     return { ok: false, error: 'Invalid channel chat ID' };
   }
 
+  if (!best.indicators.geminiVerified) {
+    await verifyLiveSignalWithGemini(best, 'AUTO');
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   const entryTime = best.freshness.latestCandleTime || nowSec;
   const signalId = `CH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
@@ -3199,14 +3219,27 @@ export async function triggerImmediateChannelSignal(
                 a.score >= sessionFallbackMinScore,
             )
           : [];
-    const chosen = sessionCandidates.find((a) => a.symbol !== ch.last_symbol) ?? sessionCandidates[0] ?? null;
+    const orderedCandidates = [
+      ...sessionCandidates.filter((a) => a.symbol !== ch.last_symbol),
+      ...sessionCandidates.filter((a) => a.symbol === ch.last_symbol),
+    ];
+    let chosen = orderedCandidates[0] ?? null;
 
     if (!chosen) {
       return {
         ok: false,
         status: 'NO_VALID_SIGNAL',
-        message: opts?.silentIfNone ? '' : 'No pair qualified above strict 60-strategy & OTC accuracy gates right now.',
+        message: opts?.silentIfNone ? '' : 'No pair qualified above strict 75-strategy & OTC accuracy gates right now.',
       };
+    }
+
+    const aiRes1 = await verifyLiveSignalWithGemini(chosen, 'AUTO');
+    if (aiRes1.contradicted && orderedCandidates.length > 1) {
+      const backup = orderedCandidates[1];
+      const aiRes2 = await verifyLiveSignalWithGemini(backup, 'AUTO');
+      if (!aiRes2.contradicted) {
+        chosen = backup;
+      }
     }
 
     if (opts?.requireEnabled) {
@@ -4563,6 +4596,7 @@ function getCallbackTouchToast(data: string): string | undefined {
   if (data.startsWith('SET_TF:')) return '✓ Timeframe updated';
   if (data.startsWith('SET_FILTER:')) return '✓ Market filter updated';
   if (data.startsWith('SET_MTG:')) return '✓ MTG mode updated';
+  if (data.startsWith('SET_GEMINI:')) return '✓ AI Engine updated';
   if (data.startsWith('CHECK_SIG:')) return '🔍 Checking trade result...';
   if (data.startsWith('EMOJI_SLOT:')) return '🎯 Send 1 Premium Emoji in chat';
   return undefined;
@@ -4969,6 +5003,13 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         return;
       }
 
+      if (data.startsWith('SET_GEMINI:')) {
+        const gemOn = data.split(':')[1] === '1' ? 1 : 0;
+        const updated = updateUserPreferences(tgId, { gemini_enabled: gemOn }) || user;
+        await sendSettingsMenu(chatId, updated, editMsgId);
+        return;
+      }
+
       if (data.startsWith('PAIR:')) {
         await handlePairInsight(chatId, user, data.slice(5), editMsgId);
         return;
@@ -5080,6 +5121,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         base64Data: base64,
         mimeType,
         engineMode: 'AUTO',
+        geminiEnabled: user.gemini_enabled === 1,
         optionalSymbol: captionHint,
         optionalTfSec: 60,
       });

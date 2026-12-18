@@ -243,6 +243,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
         allow_mtg1: scannerCfg.allow_mtg1,
         otc_strict_mode: scannerCfg.otc_strict_mode,
         loss_cooldown_min: scannerCfg.loss_cooldown_min,
+        gemini_enabled: scannerCfg.gemini_enabled ?? 1,
         payment_gateway_mode: scannerCfg.payment_gateway_mode,
       });
       setScannerCfg(res.config);
@@ -250,6 +251,25 @@ export function AdminView({ t, onMembershipChanged }: Props) {
       setActionMsg('Analysis quality & payment settings updated.');
     } catch (err) {
       setActionMsg(err instanceof Error ? err.message : 'Failed to save config.');
+    }
+  };
+
+  const handleApplyHighAccuracyPreset = async () => {
+    setActionMsg(null);
+    try {
+      const res = await api.adminUpdateConfig({
+        min_score: 78,
+        sure_shot_min_score: 86,
+        min_payout: 78,
+        allow_mtg1: 1,
+        otc_strict_mode: 1,
+        loss_cooldown_min: 15,
+      });
+      setScannerCfg(res.config);
+      if (res.gemini) setGeminiDiag(res.gemini);
+      setActionMsg('High-Accuracy Preset applied (Min Score 78 · Sure Shot 86 · Payout 78% · OTC Strict ON · Cooldown 15m).');
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Failed to apply High-Accuracy preset.');
     }
   };
 
@@ -914,7 +934,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 onChange={(e) => setScannerCfg({ ...scannerCfg, otc_strict_mode: Number(e.target.value) })}
                 className="w-full min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-slate-100"
               >
-                <option value={1}>ON — Strict 60-Strategy &amp; Anti-Chop OTC Guard</option>
+                <option value={1}>ON — Strict 75-Strategy &amp; Anti-Chop OTC Guard</option>
                 <option value={0}>OFF — Standard Fallback Allowed</option>
               </select>
             </label>
@@ -930,6 +950,17 @@ export function AdminView({ t, onMembershipChanged }: Props) {
               />
             </label>
             <label className="space-y-1.5">
+              <span className="text-slate-400 block">Master Gemini AI Engine</span>
+              <select
+                value={scannerCfg.gemini_enabled ?? 1}
+                onChange={(e) => setScannerCfg({ ...scannerCfg, gemini_enabled: Number(e.target.value) })}
+                className="w-full min-h-[44px] px-3 rounded-lg bg-[#05080F] border border-slate-800 text-slate-100"
+              >
+                <option value={1}>ON — Allow Gemini Co-Pilot (Users &amp; Channels)</option>
+                <option value={0}>OFF — Force Local 75-Strategy Engine Only</option>
+              </select>
+            </label>
+            <label className="space-y-1.5">
               <span className="text-slate-400 block">Payment Gateway Mode</span>
               <select
                 value={scannerCfg.payment_gateway_mode}
@@ -940,7 +971,14 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 <option value="CONFIGURABLE_GATEWAY">CONFIGURABLE_GATEWAY (Future Hook)</option>
               </select>
             </label>
-            <div className="sm:col-span-3 flex justify-end pt-2">
+            <div className="sm:col-span-3 flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => void handleApplyHighAccuracyPreset()}
+                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 hover:bg-emerald-500/25 text-emerald-300 font-semibold text-xs"
+              >
+                Apply High-Accuracy Preset (78 / 86 / 78% / 15m)
+              </button>
               <button
                 type="submit"
                 className="min-h-[44px] px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs"
@@ -973,11 +1011,17 @@ export function AdminView({ t, onMembershipChanged }: Props) {
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-[11px]">
               <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
                 <div className="text-slate-500">Environment Key</div>
                 <div className={`font-mono font-semibold mt-0.5 ${geminiDiag?.configured ? 'text-emerald-400' : 'text-rose-400'}`}>
                   {geminiDiag?.keyStatus || 'UNKNOWN'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
+                <div className="text-slate-500">Failover Key Pool</div>
+                <div className="font-mono font-semibold text-cyan-300 mt-0.5">
+                  {geminiDiag?.activePoolCount ?? 0}/{geminiDiag?.poolSize ?? 0} Ready
                 </div>
               </div>
               <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
@@ -999,8 +1043,8 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 </div>
               </div>
               <div className="rounded-xl bg-[#05080F] border border-slate-800 p-3">
-                <div className="text-slate-500">Where Key Is Managed</div>
-                <div className="text-slate-300 mt-0.5">Settings &gt; Secrets / Render Env</div>
+                <div className="text-slate-500">Where Keys Are Managed</div>
+                <div className="text-slate-300 mt-0.5">Secrets / Render Env (GEMINI_API_KEYS)</div>
               </div>
             </div>
 
