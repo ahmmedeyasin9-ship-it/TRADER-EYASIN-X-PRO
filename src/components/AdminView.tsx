@@ -1054,7 +1054,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 }}
                 className="min-h-[40px] px-3.5 rounded-lg bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 text-xs font-medium whitespace-nowrap disabled:opacity-50"
               >
-                {emojiBusy === 'AUTOFILL' ? 'Finding iPhone 3D...' : 'Auto-Find iPhone 3D Emojis'}
+                {emojiBusy === 'AUTOFILL' ? 'Finding Best Emojis...' : 'Auto-Find Luxury 3D Emojis'}
               </button>
               <button
                 type="button"
