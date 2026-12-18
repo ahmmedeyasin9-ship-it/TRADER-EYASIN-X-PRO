@@ -3867,16 +3867,28 @@ function matchEmojiSlotByFallback(fallbackChar: string, alreadyUsed: Set<string>
   return null;
 }
 
-const CURATED_CUSTOM_EMOJI_PACKS = [
-  'RestrictedEmoji',
-  'CrownMojis',
-  'Crypto_Emojis',
-  'cryptocurrency_tokens',
+const STYLISH_CUSTOM_EMOJI_PACKS = [
+  'FinanceEmoji',
   'TFE_Trade',
+  'TONEmoji',
+  'NeonEmoji',
+  'Crypto_Emojis',
   'EndCrypto',
-  'trade_crypto_by_fStikBot',
+  'CrownMojis',
+  'Gold_coins',
+  'Diamonds1_by_Nadya',
+  'VIPs_Channels',
+  'cryptocurrency_tokens',
+  'BTCbyKoylli',
+  'Neon_by_Any',
+  'Icon_gradient_emoji_gray',
+  'MoneyUsir',
+  'Money_emoji_gray',
+  'Cretive_Emoji',
   'EmojiAnimations',
 ];
+
+const FALLBACK_SYSTEM_EMOJI_PACKS = ['RestrictedEmoji'];
 
 export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
   onlyEmptySlots?: boolean;
@@ -3885,6 +3897,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
   filledCount: number;
   newlyUpdated: number;
   packsUsed: string[];
+  slotSources: Record<string, { packName: string; isAnimated: boolean }>;
   emojis: Record<string, BotCustomEmojiRow>;
 }> {
   if (!getBotToken()) {
@@ -3895,58 +3908,119 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
   const onlyEmpty = Boolean(opts?.onlyEmptySlots);
   const missingCount = BOT_EMOJI_SLOTS.filter((s) => !/^\d{10,25}$/.test(existing[s.slot]?.emoji_id || '')).length;
   if (onlyEmpty && missingCount === 0) {
+    let savedSources: Record<string, { packName: string; isAnimated: boolean }> = {};
+    try {
+      savedSources = JSON.parse(getBotSetting('premium_emoji_sources_json') || '{}') as Record<
+        string,
+        { packName: string; isAnimated: boolean }
+      >;
+    } catch {
+      savedSources = {};
+    }
     return {
       totalSlots: BOT_EMOJI_SLOTS.length,
       filledCount: BOT_EMOJI_SLOTS.length,
       newlyUpdated: 0,
       packsUsed: [],
+      slotSources: savedSources,
       emojis: existing,
     };
   }
 
-  type StickerEntry = { custom_emoji_id: string; emoji: string; packName: string };
+  type StickerEntry = {
+    custom_emoji_id: string;
+    emoji: string;
+    packName: string;
+    isAnimated: boolean;
+    tier: 'STYLISH' | 'SYSTEM';
+  };
   const byEmoji = new Map<string, StickerEntry[]>();
+  const stylishStickers: StickerEntry[] = [];
   const allStickers: StickerEntry[] = [];
   const packsUsed: string[] = [];
 
-  for (const packName of CURATED_CUSTOM_EMOJI_PACKS) {
-    try {
-      const res = await callTelegramApiRaw<{
-        sticker_type?: string;
-        stickers?: Array<{ custom_emoji_id?: string; emoji?: string }>;
-      }>('getStickerSet', { name: packName });
-      if (!res.ok || !res.result || !Array.isArray(res.result.stickers)) continue;
-      const customStickers = res.result.stickers.filter((s) => Boolean(s.custom_emoji_id));
-      if (customStickers.length === 0) continue;
+  const fetchPacks = async (packList: string[], tier: 'STYLISH' | 'SYSTEM') => {
+    const results = await Promise.all(
+      packList.map(async (packName) => {
+        try {
+          const res = await callTelegramApiRaw<{
+            sticker_type?: string;
+            stickers?: Array<{
+              custom_emoji_id?: string;
+              emoji?: string;
+              is_animated?: boolean;
+              is_video?: boolean;
+            }>;
+          }>('getStickerSet', { name: packName });
+          if (!res.ok || !res.result || !Array.isArray(res.result.stickers)) return null;
+          const customStickers = res.result.stickers.filter((s) => Boolean(s.custom_emoji_id));
+          if (customStickers.length === 0) return null;
+          return { packName, customStickers };
+        } catch {
+          return null;
+        }
+      }),
+    );
 
+    for (const packData of results) {
+      if (!packData) continue;
+      const { packName, customStickers } = packData;
       packsUsed.push(packName);
       for (const st of customStickers) {
         if (!st.custom_emoji_id) continue;
         const fb = (st.emoji || '✨').trim();
-        const entry: StickerEntry = { custom_emoji_id: st.custom_emoji_id, emoji: fb, packName };
+        const isAnimated = Boolean(st.is_animated || st.is_video);
+        const entry: StickerEntry = {
+          custom_emoji_id: st.custom_emoji_id,
+          emoji: fb,
+          packName,
+          isAnimated,
+          tier,
+        };
         allStickers.push(entry);
+        if (tier === 'STYLISH') stylishStickers.push(entry);
         const norm = normalizeEmojiChar(fb);
         const arr = byEmoji.get(norm) || [];
         arr.push(entry);
         byEmoji.set(norm, arr);
       }
-
-      // Stop querying extra packs once every slot has an exact candidate match
-      const allMatched = BOT_EMOJI_SLOTS.every((slotMeta) => {
-        if (onlyEmpty && /^\d{10,25}$/.test(existing[slotMeta.slot]?.emoji_id || '')) return true;
-        const candidates = [slotMeta.defaultFallback, ...slotMeta.matchFallbacks].map(normalizeEmojiChar);
-        return candidates.some((c) => byEmoji.has(c));
-      });
-      if (allMatched) break;
-    } catch {
-      // continue to next pack
     }
+  };
+
+  // Query ALL curated stylish luxury/trading/neon packs first
+  await fetchPacks(STYLISH_CUSTOM_EMOJI_PACKS, 'STYLISH');
+
+  // Check if any slots still have no match in stylish packs; only then fetch fallback system pack
+  const unmatchedInStylish = BOT_EMOJI_SLOTS.some((slotMeta) => {
+    const candidates = [slotMeta.defaultFallback, ...slotMeta.matchFallbacks].map(normalizeEmojiChar);
+    return !candidates.some((c) => byEmoji.has(c));
+  });
+  if (unmatchedInStylish) {
+    await fetchPacks(FALLBACK_SYSTEM_EMOJI_PACKS, 'SYSTEM');
   }
 
   let newlyUpdated = 0;
   const usedStickerIds = new Set<string>();
+  const slotSources: Record<string, { packName: string; isAnimated: boolean }> = {};
 
-  // Pass 1: semantic exact match per slot
+  const pickBestFromList = (list: StickerEntry[] | undefined): StickerEntry | null => {
+    if (!list || list.length === 0) return null;
+    // Prefer: (1) STYLISH + animated + unused, (2) STYLISH + unused, (3) animated + unused, (4) unused, (5) STYLISH
+    const pools = [
+      list.filter((i) => i.tier === 'STYLISH' && i.isAnimated && !usedStickerIds.has(i.custom_emoji_id)),
+      list.filter((i) => i.tier === 'STYLISH' && !usedStickerIds.has(i.custom_emoji_id)),
+      list.filter((i) => i.isAnimated && !usedStickerIds.has(i.custom_emoji_id)),
+      list.filter((i) => !usedStickerIds.has(i.custom_emoji_id)),
+      list.filter((i) => i.tier === 'STYLISH'),
+      list,
+    ];
+    for (const pool of pools) {
+      if (pool.length > 0) return pool[0];
+    }
+    return null;
+  };
+
+  // Pass 1: semantic exact match per slot (stylish packs prioritized over system packs)
   for (const slotMeta of BOT_EMOJI_SLOTS) {
     const cur = existing[slotMeta.slot];
     if (onlyEmpty && cur && /^\d{10,25}$/.test(cur.emoji_id || '')) {
@@ -3956,47 +4030,59 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     const candidates = [slotMeta.defaultFallback, ...slotMeta.matchFallbacks];
     let matched: StickerEntry | null = null;
     for (const candidate of candidates) {
-      const list = byEmoji.get(normalizeEmojiChar(candidate));
-      if (list && list.length > 0) {
-        matched = list.find((item) => !usedStickerIds.has(item.custom_emoji_id)) || list[0];
-        break;
+      const candidateList = byEmoji.get(normalizeEmojiChar(candidate));
+      const picked = pickBestFromList(candidateList);
+      if (picked && (picked.tier === 'STYLISH' || !matched)) {
+        matched = picked;
+        if (picked.tier === 'STYLISH') break;
       }
     }
     if (matched) {
       setBotCustomEmoji(slotMeta.slot, matched.custom_emoji_id, matched.emoji || slotMeta.defaultFallback);
       usedStickerIds.add(matched.custom_emoji_id);
+      slotSources[slotMeta.slot] = { packName: matched.packName, isAnimated: matched.isAnimated };
       newlyUpdated += 1;
     }
   }
 
-  // Pass 2: fill any remaining slots with verified custom emojis so 100% of slots are populated
+  // Pass 2: fill any still-empty slots with stylish thematic/animated stickers
   const afterPass1 = getBotCustomEmojis();
   for (const slotMeta of BOT_EMOJI_SLOTS) {
     const cur = afterPass1[slotMeta.slot];
-    if (cur && /^\d{10,25}$/.test(cur.emoji_id || '')) continue;
-    const fallbackPool = ['✨', '⚡', '💎', '🔥', '👑', '🚀', '📈', '🏆'];
-    let picked: StickerEntry | undefined;
-    for (const fb of fallbackPool) {
-      const list = byEmoji.get(normalizeEmojiChar(fb));
-      if (list && list.length > 0) {
-        picked = list.find((item) => !usedStickerIds.has(item.custom_emoji_id)) || list[0];
-        if (picked) break;
+    if (onlyEmpty && cur && /^\d{10,25}$/.test(cur.emoji_id || '')) continue;
+    if (slotSources[slotMeta.slot]) continue;
+
+    const thematicFallbacks = ['✨', '⚡', '💎', '🔥', '👑', '🚀', '📈', '🏆', '💰', '🪙', '🎯', '🌟', '💠'];
+    let picked: StickerEntry | null = null;
+    for (const fb of thematicFallbacks) {
+      const list = byEmoji.get(normalizeEmojiChar(fb))?.filter((s) => s.tier === 'STYLISH');
+      const cand = pickBestFromList(list);
+      if (cand && !usedStickerIds.has(cand.custom_emoji_id)) {
+        picked = cand;
+        break;
       }
     }
     if (!picked) {
-      picked = allStickers.find((item) => !usedStickerIds.has(item.custom_emoji_id)) || allStickers[0];
+      picked =
+        stylishStickers.find((s) => s.isAnimated && !usedStickerIds.has(s.custom_emoji_id)) ||
+        stylishStickers.find((s) => !usedStickerIds.has(s.custom_emoji_id)) ||
+        allStickers.find((s) => !usedStickerIds.has(s.custom_emoji_id)) ||
+        allStickers[0] ||
+        null;
     }
     if (picked) {
       setBotCustomEmoji(slotMeta.slot, picked.custom_emoji_id, picked.emoji || slotMeta.defaultFallback);
       usedStickerIds.add(picked.custom_emoji_id);
+      slotSources[slotMeta.slot] = { packName: picked.packName, isAnimated: picked.isAnimated };
       newlyUpdated += 1;
     }
   }
 
+  setBotSetting('premium_emoji_sources_json', JSON.stringify(slotSources));
   const finalMap = getBotCustomEmojis();
   const filledCount = BOT_EMOJI_SLOTS.filter((s) => /^\d{10,25}$/.test(finalMap[s.slot]?.emoji_id || '')).length;
   console.log(
-    `[Telegram Premium Emojis] Auto-populated ${filledCount}/${BOT_EMOJI_SLOTS.length} slots (updated=${newlyUpdated}) from packs: ${packsUsed.join(', ') || 'none'}`,
+    `[Telegram Premium Emojis] Curated fill ${filledCount}/${BOT_EMOJI_SLOTS.length} slots (updated=${newlyUpdated}) from packs: ${packsUsed.join(', ') || 'none'}`,
   );
 
   return {
@@ -4004,6 +4090,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     filledCount,
     newlyUpdated,
     packsUsed,
+    slotSources,
     emojis: finalMap,
   };
 }
@@ -5446,8 +5533,13 @@ export async function initTelegramBot(): Promise<void> {
   // Pre-warm live ForexFactory Economic Calendar before first signal
   void getEconomicCalendar(false).catch(() => null);
 
-  // Auto-populate any empty Premium Emoji slots from verified Telegram emoji packs
-  void autoDiscoverAndPopulatePremiumEmojis({ onlyEmptySlots: true }).catch(() => null);
+  // Auto-populate / upgrade Premium Emoji slots from stylish curated Telegram packs
+  const curatedUpgraded = getBotSetting('premium_emoji_curated_v2') === '1';
+  void autoDiscoverAndPopulatePremiumEmojis({ onlyEmptySlots: curatedUpgraded })
+    .then(() => {
+      if (!curatedUpgraded) setBotSetting('premium_emoji_curated_v2', '1');
+    })
+    .catch(() => null);
 
   // Owner chat-scoped commands (visible ONLY in the Owner's chat)
   await syncOwnerTelegramCommands();
