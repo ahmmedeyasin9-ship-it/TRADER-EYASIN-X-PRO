@@ -48,6 +48,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
   const [emojiSearch, setEmojiSearch] = useState('');
   const [emojiPackUrl, setEmojiPackUrl] = useState('');
   const [emojiNotice, setEmojiNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [channelButtonCustomIcons, setChannelButtonCustomIcons] = useState(false);
   const [lastEmojiError, setLastEmojiError] = useState<string | null>(null);
   const [emojiBusy, setEmojiBusy] = useState<string | null>(null);
 
@@ -136,6 +137,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
       setScannerCfg(cRes.config);
       if (cRes.gemini) setGeminiDiag(cRes.gemini);
       setEmojiOwnerId(eRes.ownerTelegramId);
+      setChannelButtonCustomIcons(Boolean(eRes.channelButtonCustomIcons));
       setLastEmojiError(eRes.lastEmojiError ?? null);
       setEmojiSlots(eRes.slots);
       setCustomEmojis(eRes.emojis);
@@ -1052,7 +1054,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                 }}
                 className="min-h-[40px] px-3.5 rounded-lg bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 text-xs font-medium whitespace-nowrap disabled:opacity-50"
               >
-                {emojiBusy === 'AUTOFILL' ? 'Finding Emojis...' : 'Auto-Find & Set All 38'}
+                {emojiBusy === 'AUTOFILL' ? 'Finding iPhone 3D...' : 'Auto-Find iPhone 3D Emojis'}
               </button>
               <button
                 type="button"
@@ -1115,6 +1117,42 @@ export function AdminView({ t, onMembershipChanged }: Props) {
               <div>{lastEmojiError}</div>
             </div>
           )}
+
+          <div className="rounded-xl border border-slate-800 bg-[#05080F] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+            <div>
+              <div className="font-semibold text-slate-200">Channel Button Custom Emoji Icons (Fragment Collectible Bot Only)</div>
+              <div className="text-slate-400 mt-0.5">
+                Keep OFF so channel buttons show visible emojis (💎 / 🔮). Turn ON only if your bot owns a Fragment.com collectible username (otherwise Telegram hides channel button icons).
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={emojiBusy === 'CH_ICONS'}
+              onClick={() => {
+                const next = !channelButtonCustomIcons;
+                setEmojiBusy('CH_ICONS');
+                void api
+                  .adminSetChannelButtonCustomIcons(next)
+                  .then((res) => {
+                    setChannelButtonCustomIcons(res.channelButtonCustomIcons);
+                    setEmojiNotice({
+                      kind: 'ok',
+                      text: res.channelButtonCustomIcons
+                        ? 'Enabled Fragment custom emoji IDs on channel buttons.'
+                        : 'Channel buttons set to visible fallback emojis (recommended unless bot has Fragment username).',
+                    });
+                  })
+                  .finally(() => setEmojiBusy(null));
+              }}
+              className={`min-h-[36px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap ${
+                channelButtonCustomIcons
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-slate-700 bg-slate-800/70 text-slate-300'
+              }`}
+            >
+              {channelButtonCustomIcons ? 'ON (Fragment Bot)' : 'OFF (Show Visible Emojis)'}
+            </button>
+          </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
             <div className="flex flex-col sm:flex-row gap-2">

@@ -309,10 +309,18 @@ export const api = {
     requestJson<{
       ok: true;
       ownerTelegramId: string;
+      channelButtonCustomIcons?: boolean;
       lastEmojiError?: string | null;
       slots: BotEmojiSlotMeta[];
       emojis: Record<string, { slot: string; emoji_id: string; fallback: string }>;
     }>('/api/admin/custom-emojis', {}, 'admin'),
+
+  adminSetChannelButtonCustomIcons: (enabled: boolean) =>
+    requestJson<{ ok: true; channelButtonCustomIcons: boolean }>(
+      '/api/admin/custom-emojis/channel-icons',
+      { method: 'POST', body: JSON.stringify({ enabled }) },
+      'admin',
+    ),
 
   adminSetEmojiOwner: (telegramId: string) =>
     requestJson<{ ok: true; ownerTelegramId: string }>(

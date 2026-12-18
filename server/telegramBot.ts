@@ -725,7 +725,7 @@ function reactTelegramMessage(chatId: number, messageId: number, emoji: string):
 function maybeRecordEmojiFailure(htmlText: string, replyMarkup: Record<string, unknown> | undefined, desc?: string): void {
   if (!desc) return;
   const hasCustom = htmlText.includes('<tg-emoji') || JSON.stringify(replyMarkup ?? {}).includes('icon_custom_emoji_id');
-  if (hasCustom && /emoji|document|icon|style|right|premium|fragment/i.test(desc)) {
+  if (hasCustom && /emoji|document|icon|style|right|premium|fragment|custom_emoji|forbidden/i.test(desc)) {
     botState.lastEmojiError = desc;
   }
 }
@@ -932,12 +932,20 @@ async function sendTelegramPhotoPng(
     }
   };
 
+  const hasCustom = htmlCaption.includes('<tg-emoji') || JSON.stringify(replyMarkup ?? {}).includes('icon_custom_emoji_id');
+
   const first = await attemptSend(Boolean(messageEffectId), true, htmlCaption, replyMarkup);
-  if (first.ok) return first;
+  if (first.ok) {
+    if (hasCustom) botState.lastEmojiError = null;
+    return first;
+  }
 
   if (messageEffectId) {
     const withoutEffect = await attemptSend(false, true, htmlCaption, replyMarkup);
-    if (withoutEffect.ok) return withoutEffect;
+    if (withoutEffect.ok) {
+      if (hasCustom) botState.lastEmojiError = null;
+      return withoutEffect;
+    }
   }
 
   const textEmojiOnly = await attemptSend(false, true, htmlCaption, stripButtonCustomIcons(replyMarkup));
@@ -2084,15 +2092,22 @@ function buildChannelInlineMarkup(): { inline_keyboard: TgInlineBtn[][] } | unde
   if (botUsername) {
     const brandEntry = map.brand;
     const futureEntry = map.miniapp_future || map.future;
-    const brandCustom = brandEntry && /^\d{10,25}$/.test(brandEntry.emoji_id) ? brandEntry.emoji_id : undefined;
-    const futureCustom = futureEntry && /^\d{10,25}$/.test(futureEntry.emoji_id) ? futureEntry.emoji_id : undefined;
+    const brandFallback = (brandEntry?.fallback || '💎').trim();
+    const futureFallback = (futureEntry?.fallback || '🔮').trim();
+    // Telegram Bot API 9.4 only renders icon_custom_emoji_id in Channels if the bot owns a Fragment Collectible Username.
+    // Otherwise Telegram silently strips icon_custom_emoji_id while returning ok:true, leaving channel buttons with no emoji.
+    const useChannelCustomButtonIcons = getBotSetting('channel_button_custom_icons') === '1';
+    const brandCustom =
+      useChannelCustomButtonIcons && brandEntry && /^\d{10,25}$/.test(brandEntry.emoji_id) ? brandEntry.emoji_id : undefined;
+    const futureCustom =
+      useChannelCustomButtonIcons && futureEntry && /^\d{10,25}$/.test(futureEntry.emoji_id) ? futureEntry.emoji_id : undefined;
     rows.push([
       brandCustom
         ? { text: `𝐎𝐩𝐞𝐧 @${botUsername}`, url: `https://t.me/${botUsername}`, icon_custom_emoji_id: brandCustom, style: 'success' }
-        : { text: `${(brandEntry?.fallback || '💎').trim()} 𝐎𝐩𝐞𝐧 @${botUsername}`, url: `https://t.me/${botUsername}`, style: 'success' },
+        : { text: `${brandFallback} 𝐎𝐩𝐞𝐧 @${botUsername}`, url: `https://t.me/${botUsername}`, style: 'success' },
       futureCustom
         ? { text: '𝐅𝐮𝐭𝐮𝐫𝐞 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩', url: `https://t.me/${botUsername}?start=future`, icon_custom_emoji_id: futureCustom, style: 'primary' }
-        : { text: `${(futureEntry?.fallback || '🔮').trim()} 𝐅𝐮𝐭𝐮𝐫𝐞 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩`, url: `https://t.me/${botUsername}?start=future`, style: 'primary' },
+        : { text: `${futureFallback} 𝐅𝐮𝐭𝐮𝐫𝐞 𝐌𝐢𝐧𝐢 𝐀𝐩𝐩`, url: `https://t.me/${botUsername}?start=future`, style: 'primary' },
     ]);
   }
   return rows.length > 0 ? { inline_keyboard: rows } : undefined;
@@ -3867,28 +3882,27 @@ function matchEmojiSlotByFallback(fallbackChar: string, alreadyUsed: Set<string>
   return null;
 }
 
-const STYLISH_CUSTOM_EMOJI_PACKS = [
+// Clean iPhone / Apple 3D Animated Emoji Packs prioritized first for crisp iOS aesthetic across all chats
+const IPHONE_APPLE_EMOJI_PACKS = [
+  'RestrictedEmoji',
+  'EmojiAnimations',
+  'Emoji_IOS_generation_by_Any',
+  'archangelmusqiueios',
+  'Threedchannelemojis',
+  'tgiosicons',
+  'tgmacicons',
+  'AppleincEmoji',
+];
+
+const LUXURY_ANIMATED_BACKUP_PACKS = [
   'FinanceEmoji',
-  'TFE_Trade',
-  'TONEmoji',
-  'NeonEmoji',
-  'Crypto_Emojis',
-  'EndCrypto',
   'CrownMojis',
+  'TONEmoji',
+  'TFE_Trade',
   'Gold_coins',
   'Diamonds1_by_Nadya',
   'VIPs_Channels',
-  'cryptocurrency_tokens',
-  'BTCbyKoylli',
-  'Neon_by_Any',
-  'Icon_gradient_emoji_gray',
-  'MoneyUsir',
-  'Money_emoji_gray',
-  'Cretive_Emoji',
-  'EmojiAnimations',
 ];
-
-const FALLBACK_SYSTEM_EMOJI_PACKS = ['RestrictedEmoji'];
 
 export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
   onlyEmptySlots?: boolean;
@@ -3931,17 +3945,18 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     custom_emoji_id: string;
     emoji: string;
     packName: string;
+    packPriority: number;
     isAnimated: boolean;
-    tier: 'STYLISH' | 'SYSTEM';
+    tier: 'IPHONE_3D' | 'LUXURY';
   };
   const byEmoji = new Map<string, StickerEntry[]>();
-  const stylishStickers: StickerEntry[] = [];
+  const iphoneStickers: StickerEntry[] = [];
   const allStickers: StickerEntry[] = [];
   const packsUsed: string[] = [];
 
-  const fetchPacks = async (packList: string[], tier: 'STYLISH' | 'SYSTEM') => {
+  const fetchPacks = async (packList: string[], tier: 'IPHONE_3D' | 'LUXURY') => {
     const results = await Promise.all(
-      packList.map(async (packName) => {
+      packList.map(async (packName, idx) => {
         try {
           const res = await callTelegramApiRaw<{
             sticker_type?: string;
@@ -3955,7 +3970,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
           if (!res.ok || !res.result || !Array.isArray(res.result.stickers)) return null;
           const customStickers = res.result.stickers.filter((s) => Boolean(s.custom_emoji_id));
           if (customStickers.length === 0) return null;
-          return { packName, customStickers };
+          return { packName, packPriority: idx, customStickers };
         } catch {
           return null;
         }
@@ -3964,7 +3979,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
 
     for (const packData of results) {
       if (!packData) continue;
-      const { packName, customStickers } = packData;
+      const { packName, packPriority, customStickers } = packData;
       packsUsed.push(packName);
       for (const st of customStickers) {
         if (!st.custom_emoji_id) continue;
@@ -3974,11 +3989,12 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
           custom_emoji_id: st.custom_emoji_id,
           emoji: fb,
           packName,
+          packPriority,
           isAnimated,
           tier,
         };
         allStickers.push(entry);
-        if (tier === 'STYLISH') stylishStickers.push(entry);
+        if (tier === 'IPHONE_3D') iphoneStickers.push(entry);
         const norm = normalizeEmojiChar(fb);
         const arr = byEmoji.get(norm) || [];
         arr.push(entry);
@@ -3987,32 +4003,36 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     }
   };
 
-  // Query ALL curated stylish luxury/trading/neon packs first
-  await fetchPacks(STYLISH_CUSTOM_EMOJI_PACKS, 'STYLISH');
+  // Query iPhone / Apple 3D Animated Emoji Packs first
+  await fetchPacks(IPHONE_APPLE_EMOJI_PACKS, 'IPHONE_3D');
 
-  // Check if any slots still have no match in stylish packs; only then fetch fallback system pack
-  const unmatchedInStylish = BOT_EMOJI_SLOTS.some((slotMeta) => {
+  // Query animated luxury finance/crown backup packs only for missing symbols or non-animated slots
+  const needsBackup = BOT_EMOJI_SLOTS.some((slotMeta) => {
     const candidates = [slotMeta.defaultFallback, ...slotMeta.matchFallbacks].map(normalizeEmojiChar);
-    return !candidates.some((c) => byEmoji.has(c));
+    return !candidates.some((c) => byEmoji.get(c)?.some((s) => s.isAnimated));
   });
-  if (unmatchedInStylish) {
-    await fetchPacks(FALLBACK_SYSTEM_EMOJI_PACKS, 'SYSTEM');
+  if (needsBackup) {
+    await fetchPacks(LUXURY_ANIMATED_BACKUP_PACKS, 'LUXURY');
   }
 
   let newlyUpdated = 0;
   const usedStickerIds = new Set<string>();
   const slotSources: Record<string, { packName: string; isAnimated: boolean }> = {};
 
+  const sortByPriority = (arr: StickerEntry[]): StickerEntry[] =>
+    [...arr].sort((a, b) => a.packPriority - b.packPriority);
+
   const pickBestFromList = (list: StickerEntry[] | undefined): StickerEntry | null => {
     if (!list || list.length === 0) return null;
-    // Prefer: (1) STYLISH + animated + unused, (2) STYLISH + unused, (3) animated + unused, (4) unused, (5) STYLISH
+    // Prefer: (1) iPhone/Apple 3D + animated + unused, (2) iPhone/Apple 3D + unused, (3) Luxury + animated + unused, (4) animated + unused, (5) unused, (6) iPhone/Apple 3D
     const pools = [
-      list.filter((i) => i.tier === 'STYLISH' && i.isAnimated && !usedStickerIds.has(i.custom_emoji_id)),
-      list.filter((i) => i.tier === 'STYLISH' && !usedStickerIds.has(i.custom_emoji_id)),
-      list.filter((i) => i.isAnimated && !usedStickerIds.has(i.custom_emoji_id)),
-      list.filter((i) => !usedStickerIds.has(i.custom_emoji_id)),
-      list.filter((i) => i.tier === 'STYLISH'),
-      list,
+      sortByPriority(list.filter((i) => i.tier === 'IPHONE_3D' && i.isAnimated && !usedStickerIds.has(i.custom_emoji_id))),
+      sortByPriority(list.filter((i) => i.tier === 'IPHONE_3D' && !usedStickerIds.has(i.custom_emoji_id))),
+      sortByPriority(list.filter((i) => i.tier === 'LUXURY' && i.isAnimated && !usedStickerIds.has(i.custom_emoji_id))),
+      sortByPriority(list.filter((i) => i.isAnimated && !usedStickerIds.has(i.custom_emoji_id))),
+      sortByPriority(list.filter((i) => !usedStickerIds.has(i.custom_emoji_id))),
+      sortByPriority(list.filter((i) => i.tier === 'IPHONE_3D')),
+      sortByPriority(list),
     ];
     for (const pool of pools) {
       if (pool.length > 0) return pool[0];
@@ -4020,7 +4040,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     return null;
   };
 
-  // Pass 1: semantic exact match per slot (stylish packs prioritized over system packs)
+  // Pass 1: semantic exact match per slot (iPhone / Apple 3D packs prioritized first)
   for (const slotMeta of BOT_EMOJI_SLOTS) {
     const cur = existing[slotMeta.slot];
     if (onlyEmpty && cur && /^\d{10,25}$/.test(cur.emoji_id || '')) {
@@ -4032,20 +4052,21 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     for (const candidate of candidates) {
       const candidateList = byEmoji.get(normalizeEmojiChar(candidate));
       const picked = pickBestFromList(candidateList);
-      if (picked && (picked.tier === 'STYLISH' || !matched)) {
+      if (picked && (picked.tier === 'IPHONE_3D' || !matched)) {
         matched = picked;
-        if (picked.tier === 'STYLISH') break;
+        if (picked.tier === 'IPHONE_3D' && picked.isAnimated) break;
       }
     }
     if (matched) {
-      setBotCustomEmoji(slotMeta.slot, matched.custom_emoji_id, matched.emoji || slotMeta.defaultFallback);
+      const cleanFallback = slotMeta.defaultFallback || matched.emoji || '✨';
+      setBotCustomEmoji(slotMeta.slot, matched.custom_emoji_id, cleanFallback);
       usedStickerIds.add(matched.custom_emoji_id);
       slotSources[slotMeta.slot] = { packName: matched.packName, isAnimated: matched.isAnimated };
       newlyUpdated += 1;
     }
   }
 
-  // Pass 2: fill any still-empty slots with stylish thematic/animated stickers
+  // Pass 2: fill any still-empty slots with animated iPhone / Apple 3D stickers
   const afterPass1 = getBotCustomEmojis();
   for (const slotMeta of BOT_EMOJI_SLOTS) {
     const cur = afterPass1[slotMeta.slot];
@@ -4055,7 +4076,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     const thematicFallbacks = ['✨', '⚡', '💎', '🔥', '👑', '🚀', '📈', '🏆', '💰', '🪙', '🎯', '🌟', '💠'];
     let picked: StickerEntry | null = null;
     for (const fb of thematicFallbacks) {
-      const list = byEmoji.get(normalizeEmojiChar(fb))?.filter((s) => s.tier === 'STYLISH');
+      const list = byEmoji.get(normalizeEmojiChar(fb))?.filter((s) => s.tier === 'IPHONE_3D');
       const cand = pickBestFromList(list);
       if (cand && !usedStickerIds.has(cand.custom_emoji_id)) {
         picked = cand;
@@ -4064,14 +4085,15 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
     }
     if (!picked) {
       picked =
-        stylishStickers.find((s) => s.isAnimated && !usedStickerIds.has(s.custom_emoji_id)) ||
-        stylishStickers.find((s) => !usedStickerIds.has(s.custom_emoji_id)) ||
+        iphoneStickers.find((s) => s.isAnimated && !usedStickerIds.has(s.custom_emoji_id)) ||
+        iphoneStickers.find((s) => !usedStickerIds.has(s.custom_emoji_id)) ||
+        allStickers.find((s) => s.isAnimated && !usedStickerIds.has(s.custom_emoji_id)) ||
         allStickers.find((s) => !usedStickerIds.has(s.custom_emoji_id)) ||
         allStickers[0] ||
         null;
     }
     if (picked) {
-      setBotCustomEmoji(slotMeta.slot, picked.custom_emoji_id, picked.emoji || slotMeta.defaultFallback);
+      setBotCustomEmoji(slotMeta.slot, picked.custom_emoji_id, slotMeta.defaultFallback || picked.emoji || '✨');
       usedStickerIds.add(picked.custom_emoji_id);
       slotSources[slotMeta.slot] = { packName: picked.packName, isAnimated: picked.isAnimated };
       newlyUpdated += 1;
@@ -4082,7 +4104,7 @@ export async function autoDiscoverAndPopulatePremiumEmojis(opts?: {
   const finalMap = getBotCustomEmojis();
   const filledCount = BOT_EMOJI_SLOTS.filter((s) => /^\d{10,25}$/.test(finalMap[s.slot]?.emoji_id || '')).length;
   console.log(
-    `[Telegram Premium Emojis] Curated fill ${filledCount}/${BOT_EMOJI_SLOTS.length} slots (updated=${newlyUpdated}) from packs: ${packsUsed.join(', ') || 'none'}`,
+    `[Telegram Premium Emojis] iPhone/Apple 3D fill ${filledCount}/${BOT_EMOJI_SLOTS.length} slots (updated=${newlyUpdated}) from packs: ${packsUsed.join(', ') || 'none'}`,
   );
 
   return {
@@ -4265,7 +4287,7 @@ export async function testCustomEmojiInTelegram(slot?: string): Promise<{
       textEmojiOk: true,
       buttonEmojiOk: true,
       message: hasPremiumId
-        ? `Live test sent to TG ID ${targetOwnerId}! Both <tg-emoji> and button icon rendered.`
+        ? `Live test sent to TG ID ${targetOwnerId}! Note: In DMs, Creator Telegram Premium renders animated emojis; in Channels, Telegram additionally requires a Fragment Collectible Username linked to @${botState.botUsername || 'your_bot'}.`
         : `Manual emoji test sent to TG ID ${targetOwnerId}!`,
     };
   }
@@ -5533,11 +5555,11 @@ export async function initTelegramBot(): Promise<void> {
   // Pre-warm live ForexFactory Economic Calendar before first signal
   void getEconomicCalendar(false).catch(() => null);
 
-  // Auto-populate / upgrade Premium Emoji slots from stylish curated Telegram packs
-  const curatedUpgraded = getBotSetting('premium_emoji_curated_v2') === '1';
-  void autoDiscoverAndPopulatePremiumEmojis({ onlyEmptySlots: curatedUpgraded })
+  // Auto-populate / upgrade Premium Emoji slots from iPhone / Apple 3D animated Telegram packs
+  const iphoneUpgraded = getBotSetting('premium_emoji_iphone_v3') === '1';
+  void autoDiscoverAndPopulatePremiumEmojis({ onlyEmptySlots: iphoneUpgraded })
     .then(() => {
-      if (!curatedUpgraded) setBotSetting('premium_emoji_curated_v2', '1');
+      if (!iphoneUpgraded) setBotSetting('premium_emoji_iphone_v3', '1');
     })
     .catch(() => null);
 

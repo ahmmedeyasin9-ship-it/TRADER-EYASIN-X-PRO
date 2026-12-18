@@ -1448,10 +1448,17 @@ async function createServer() {
     res.json({
       ok: true,
       ownerTelegramId: getBotOwnerId() || '',
+      channelButtonCustomIcons: getBotSetting('channel_button_custom_icons') === '1',
       lastEmojiError: getTelegramBotStatus().lastEmojiError,
       slots: BOT_EMOJI_SLOTS,
       emojis: getBotCustomEmojis(),
     });
+  });
+
+  app.post('/api/admin/custom-emojis/channel-icons', requireAdminAuth, (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    setBotSetting('channel_button_custom_icons', enabled ? '1' : '0');
+    res.json({ ok: true, channelButtonCustomIcons: enabled });
   });
 
   app.post('/api/admin/custom-emojis/owner', requireAdminAuth, async (req, res) => {
