@@ -293,6 +293,15 @@ function stripHtmlToPlain(html: string): string {
     .replace(/&gt;/g, '>');
 }
 
+// Telegram counts photo caption length (max 1024) AFTER parsing HTML entities (<tg-emoji> counts as its fallback char, NOT ~45 HTML chars).
+// Never raw-slice HTML strings, as that cuts mid-tag or chops the bottom OWNER @username line!
+function prepareTelegramPhotoCaption(html: string, maxVisible = 1000): string {
+  const plainLen = stripHtmlToPlain(html).length;
+  if (plainLen <= maxVisible) return html;
+  const plain = stripHtmlToPlain(html);
+  return plain.length <= maxVisible ? plain : `${plain.slice(0, maxVisible - 1)}…`;
+}
+
 function findButtonFallbackByEmojiId(emojiId: string): string | null {
   const customMap = getBotCustomEmojis();
   for (const entry of Object.values(customMap)) {
@@ -888,7 +897,7 @@ async function sendTelegramPhotoPng(
   ) => {
     const form = new FormData();
     form.append('chat_id', String(chatId));
-    form.append('caption', captionText.slice(0, 1020));
+    form.append('caption', withHtml ? prepareTelegramPhotoCaption(captionText, 1000) : captionText.slice(0, 1000));
     if (withHtml) {
       form.append('parse_mode', 'HTML');
     }
@@ -1555,9 +1564,35 @@ async function sendManualPairsGrid(
 }
 
 function describeTrendSummary(a: MarketAnalysisDiagnostics): string {
-  if (a.indicators.trendBias === 'BULLISH') return 'Uptrend Follow';
-  if (a.indicators.trendBias === 'BEARISH') return 'Downtrend Follow';
-  return 'Ranging Structure';
+  if (a.indicators.trendBias === 'BULLISH') return 'Uptrend';
+  if (a.indicators.trendBias === 'BEARISH') return 'Downtrend';
+  return 'Ranging';
+}
+
+function formatCompactNewsNote(rawNote: string): string {
+  let clean = (rawNote || 'Neutral Macro')
+    .replace(/^News\s+(?:Bullish|Bearish|Mixed|Neutral)\s*(?:\([^)]+\))?\s*:\s*/i, '')
+    .replace(/\s*\((?:BULLISH|BEARISH)\)\s*$/i, '')
+    .trim();
+  if (!clean) clean = 'Safe · No Impact';
+  if (clean.length > 42) {
+    clean = `${clean.slice(0, 39).trim()}…`;
+  }
+  return clean;
+}
+
+function formatCompactAnalysisNote(best: MarketAnalysisDiagnostics, includeStrategies = true): string {
+  const parts: string[] = [];
+  if (includeStrategies) {
+    parts.push(`${best.indicators.agreedStrategies}/${best.indicators.totalStrategies} (${best.indicators.consensusPct}%)`);
+  }
+  const pattern = (best.indicators.patternDetected || 'Price Action').replace(/\s+Candles?/i, '');
+  parts.push(pattern);
+  parts.push(`ADX ${best.indicators.adx14.toFixed(0)}`);
+  parts.push(`RSI ${best.indicators.rsi14.toFixed(0)}`);
+  parts.push(`MTF ${best.indicators.mtfTrend}`);
+  const out = parts.join(' · ');
+  return out.length > 74 ? `${out.slice(0, 71).trim()}…` : out;
 }
 
 function buildSignalCaption(params: {
@@ -1576,39 +1611,36 @@ function buildSignalCaption(params: {
   const quotaIcon = ce('quota', '🆓', map);
   const dirIcon =
     best.direction === 'CALL'
-      ? `${ce('call', '🟢', map)} CALL ▲`
-      : `${ce('put', '🔴', map)} PUT ▼`;
+      ? `${ce('call', '🟢', map)} 𝐂𝐀𝐋𝐋 ▲`
+      : `${ce('put', '🔴', map)} 𝐏𝐔𝐓 ▼`;
 
   const entryHHMM = formatBdHHMM(entryTimeSec);
   const tfText =
     mode === 'FUTURE' && higherTfLabel
-      ? `${best.timeframeLabel.toUpperCase()} + ${higherTfLabel.toUpperCase()} HTF`
+      ? `${best.timeframeLabel.toUpperCase()}+${higherTfLabel.toUpperCase()}`
       : best.timeframeLabel.toUpperCase();
 
   const quotaLine = !afterQuota.isPaid
     ? mode === 'FUTURE'
-      ? `${quotaIcon} <b>Free Quota:</b> <code>${afterQuota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code> Future left today`
-      : `${quotaIcon} <b>Free Quota:</b> <code>${afterQuota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> Live left today`
-    : `${crownIcon} <b>Plan:</b> <code>UNLIMITED PRO</code>`;
+      ? `${quotaIcon} <b>𝐅𝐫𝐞𝐞 𝐐𝐮𝐨𝐭𝐚 :</b> <code>${afterQuota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code> 𝐅𝐮𝐭𝐮𝐫𝐞`
+      : `${quotaIcon} <b>𝐅𝐫𝐞𝐞 𝐐𝐮𝐨𝐭𝐚 :</b> <code>${afterQuota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> 𝐋𝐢𝐯𝐞`
+    : `${crownIcon} <b>𝐏𝐥𝐚𝐧 :</b> <code>UNLIMITED PRO</code>`;
 
-  const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
-  const divNote = best.indicators.rsiDivergence !== 'NONE' ? ` (${best.indicators.rsiDivergence} Div)` : '';
-  const consensusNote = `${best.indicators.agreedStrategies}/${best.indicators.totalStrategies} Strategies (${best.indicators.consensusPct}%)`;
-  const analysisNote = `${consensusNote} · ${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)}${divNote} · MTF ${best.indicators.mtfTrend}${best.indicators.mtfConfirmed ? ' (Real HTF)' : ''} · CHOP ${best.indicators.choppinessIndex} · ${best.indicators.srContext}${fibNote}`;
+  const analysisNote = formatCompactAnalysisNote(best, true);
   const newsEmoji =
     best.indicators.fundamentalBias === 'BULLISH'
       ? ce('call', '🟢', map)
       : best.indicators.fundamentalBias === 'BEARISH'
         ? ce('put', '🔴', map)
         : ce('news', '📰', map);
-  const newsLine = `${newsEmoji} <b>News Direction:</b> <code>${escapeHtml(best.indicators.fundamentalNote)}</code>`;
-  const modeLabel = mode === 'FUTURE' ? 'FUTURE SIGNAL' : mode === 'MANUAL' ? 'MANUAL SIGNAL' : 'AUTO #1 SIGNAL';
+  const newsLine = `${newsEmoji} <b>𝐍𝐞𝐰𝐬 :</b> <code>${escapeHtml(formatCompactNewsNote(best.indicators.fundamentalNote))}</code>`;
+  const modeLabel = mode === 'FUTURE' ? '𝐅𝐔𝐓𝐔𝐑𝐄 𝐒𝐈𝐆𝐍𝐀𝐋' : mode === 'MANUAL' ? '𝐌𝐀𝐍𝐔𝐀𝐋 𝐒𝐈𝐆𝐍𝐀𝐋' : '𝐀𝐔𝐓𝐎 #𝟏 𝐒𝐈𝐆𝐍𝐀𝐋';
 
   return renderBotTemplate(
     'signal_card',
     lang,
     {
-      mode: escapeHtml(modeLabel),
+      mode: modeLabel,
       asset: escapeHtml(best.name),
       signal: dirIcon,
       trend: escapeHtml(describeTrendSummary(best)),
@@ -2335,16 +2367,12 @@ async function handlePairInsight(
   });
 
   const caption = [
-    `<b>${ce('pair', '🎯', map)} PAIR INSIGHT — ${escapeHtml(analysis.name)}</b>`,
-    '',
-    `${ce('volatility', '📊', map)} <b>Direction:</b> <code>${analysis.direction}</code> · <b>Score:</b> <code>${analysis.score}/100</code>`,
-    `${ce('payout', '💰', map)} <b>Price:</b> <code>${analysis.price.toFixed(analysis.precision)}</code> · <b>Payout:</b> <code>${analysis.payout}%</code>`,
-    `${ce('results', '📈', map)} <b>Trend/MTF:</b> <code>${analysis.indicators.trendBias} / ${analysis.indicators.mtfTrend}</code> · <b>ADX:</b> <code>${analysis.indicators.adx14.toFixed(1)}</code>`,
-    `<blockquote>🕯 <b>Structure & Pattern:</b> ${escapeHtml(analysis.indicators.marketStructure.replace(/_/g, ' '))} · ${escapeHtml(analysis.indicators.patternDetected)}`,
-    `📉 <b>RSI/MACD/BB:</b> RSI ${analysis.indicators.rsi14.toFixed(1)} · BB ${(analysis.indicators.bbPercentB * 100).toFixed(0)}% · Vol ${analysis.indicators.volumeRatio.toFixed(2)}x`,
-    `📍 <b>S/R & Fib:</b> ${escapeHtml(analysis.indicators.srContext)} (${analysis.indicators.fibRetracePct}% Fib)`,
-    `🌐 <b>Macro & Psych:</b> ${escapeHtml(analysis.indicators.fundamentalNote)} · ${escapeHtml(analysis.indicators.psychologyState)}</blockquote>`,
-    `✅ <b>Qualified:</b> <code>${analysis.qualified ? 'YES' : `NO (${analysis.rejectionReasons[0] || 'Filtered'})`}</code>`,
+    `<b>${ce('pair', '🎯', map)} 𝐏𝐀𝐈𝐑 𝐈𝐍𝐒𝐈𝐆𝐇𝐓 — ${escapeHtml(analysis.name)}</b>`,
+    `${ce('volatility', '📊', map)} <b>𝐒𝐢𝐠𝐧𝐚𝐥 :</b> <code>${analysis.direction}</code> · <code>${analysis.score}/100</code>`,
+    `${ce('payout', '💰', map)} <b>𝐏𝐚𝐲𝐨𝐮𝐭 :</b> <code>${analysis.payout}%</code> · <b>𝐑𝐞𝐟 :</b> <code>${analysis.price.toFixed(analysis.precision)}</code>`,
+    `${ce('results', '📈', map)} <b>𝐓𝐫𝐞𝐧𝐝 :</b> <code>${analysis.indicators.trendBias} / ${analysis.indicators.mtfTrend}</code>`,
+    `<blockquote>${ce('analysis', '🧠', map)} <b>𝐀𝐧𝐚𝐥𝐲𝐬𝐢𝐬 :</b> <code>${escapeHtml(formatCompactAnalysisNote(analysis, false))}</code></blockquote>`,
+    `${ce('news', '📰', map)} <b>𝐍𝐞𝐰𝐬 :</b> <code>${escapeHtml(formatCompactNewsNote(analysis.indicators.fundamentalNote))}</code>`,
   ].join('\n');
 
   const backMarkup: { inline_keyboard: TgInlineBtn[][] } = {
@@ -2624,26 +2652,24 @@ async function dispatchTool(chatId: number, user: UserRow, tool: string, editMes
       : 'None';
 
     const devLine = renderBotTemplate('developer_line', lang, {}, map);
-    const brandPlain = escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || 'TRADER EYASIN X PRO');
+    const brandPlain = escapeHtml(stripHtmlToPlain(getRawTemplateText('brand_name', lang)).trim() || '𝐓𝐑𝐀𝐃𝐄𝐑 𝐄𝐘𝐀𝐒𝐈𝐍 𝐗 𝐏𝐑𝐎');
     const displayUser = freshUser.username ? `@${freshUser.username}` : freshUser.first_name || tgId;
     const lines = [
-      `<blockquote><b>${ce('results', '📈', map)} ${brandPlain} — RESULTS</b>`,
-      `👤 <b>User:</b> ${escapeHtml(displayUser)} (<code>${escapeHtml(tgId)}</code>)`,
-      `${ce('crown', '👑', map)} <b>Plan:</b> <code>${escapeHtml(freshUser.membership_plan === 'NONE' ? 'FREE' : freshUser.membership_plan)}</code> · <code>${escapeHtml(freshUser.membership_status)}</code>`,
+      `<blockquote><b>${ce('results', '📈', map)} ${brandPlain} — 𝐑𝐄𝐒𝐔𝐋𝐓𝐒</b>`,
+      `👤 <b>𝐔𝐬𝐞𝐫 :</b> ${escapeHtml(displayUser)}`,
+      `${ce('crown', '👑', map)} <b>𝐏𝐥𝐚𝐧 :</b> <code>${escapeHtml(freshUser.membership_plan === 'NONE' ? 'FREE' : freshUser.membership_plan)}</code> · <code>${escapeHtml(freshUser.membership_status)}</code>`,
       ...(quota.isPaid
-        ? [`⏳ <b>Expiry:</b> <code>${escapeHtml(expiry)}</code> (<code>UNLIMITED</code>)`]
-        : [`${ce('quota', '🆓', map)} <b>Today Quota:</b> Live <code>${quota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · Future <code>${quota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`]),
+        ? [`${ce('clock', '🕒', map)} <b>𝐄𝐱𝐩𝐢𝐫𝐲 :</b> <code>${escapeHtml(expiry)}</code>`]
+        : [`${ce('quota', '🆓', map)} <b>𝐐𝐮𝐨𝐭𝐚 :</b> 𝐋𝐢𝐯𝐞 <code>${quota.liveRemaining}/${FREE_DAILY_LIMITS.LIVE}</code> · 𝐅𝐮𝐭𝐮𝐫𝐞 <code>${quota.futureRemaining}/${FREE_DAILY_LIMITS.FUTURE}</code>`]),
       '</blockquote>',
       '',
-      `${ce('volatility', '📊', map)} <b>Total Signals:</b> <code>${stats.totalSignals}</code>`,
-      `${ce('win', '🏆', map)} <b>Win:</b> <code>${stats.verifiedAccurate}</code> · ${ce('loss', '💔', map)} <b>Loss:</b> <code>${stats.verifiedUnsuccessful}</code> · ${ce('draw', '⚖️', map)} <b>Draw:</b> <code>${stats.drawSignals}</code>`,
-      `${ce('pair', '🎯', map)} <b>Accuracy:</b> <code>${stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}</code>`,
-      `${ce('shield', '🛡', map)} <b>MTG 1:</b> <code>${stats.mtg1Accurate}/${stats.mtg1Total}</code> (<code>${stats.mtg1AccuracyPct !== null ? `${stats.mtg1AccuracyPct}%` : '—'}</code>)`,
-      `${ce('live', '⚡', map)} <b>Sure Shot:</b> <code>${stats.sureShotAccurate}/${stats.sureShotTotal}</code> (<code>${stats.sureShotAccuracyPct !== null ? `${stats.sureShotAccuracyPct}%` : '—'}</code>)`,
+      `${ce('volatility', '📊', map)} <b>𝐓𝐨𝐭𝐚𝐥 :</b> <code>${stats.totalSignals}</code> · ${ce('pair', '🎯', map)} <b>𝐀𝐜𝐜𝐮𝐫𝐚𝐜𝐲 :</b> <code>${stats.accuracyPct !== null ? `${stats.accuracyPct}%` : '—'}</code>`,
+      `${ce('win', '🏆', map)} <b>𝐖𝐢𝐧 :</b> <code>${stats.verifiedAccurate}</code> · ${ce('loss', '💔', map)} <b>𝐋𝐨𝐬𝐬 :</b> <code>${stats.verifiedUnsuccessful}</code> · ${ce('draw', '⚖️', map)} <b>𝐃𝐫𝐚𝐰 :</b> <code>${stats.drawSignals}</code>`,
+      `${ce('shield', '🛡', map)} <b>𝐌𝐓𝐆 𝟏 :</b> <code>${stats.mtg1Accurate}/${stats.mtg1Total}</code> · ${ce('live', '⚡', map)} <b>𝐒𝐮𝐫𝐞 𝐒𝐡𝐨𝐭 :</b> <code>${stats.sureShotAccurate}/${stats.sureShotTotal}</code>`,
       ...(recent.length > 0
         ? [
             '',
-            '<b>🕒 Recent Signals:</b>',
+            `${ce('clock', '🕒', map)} <b>𝐑𝐞𝐜𝐞𝐧𝐭 :</b>`,
             ...recent.map((r) => `• <b>${escapeHtml(r.market_name)}</b> <code>${r.direction}</code> → <code>${r.status}</code>`),
           ]
         : []),
@@ -2986,12 +3012,11 @@ function buildChannelSignalCaption(
   const map = getEmojiMap();
   const dirIcon =
     best.direction === 'CALL'
-      ? `${ce('call', '🟢', map)} CALL ▲`
-      : `${ce('put', '🔴', map)} PUT ▼`;
+      ? `${ce('call', '🟢', map)} 𝐂𝐀𝐋𝐋 ▲`
+      : `${ce('put', '🔴', map)} 𝐏𝐔𝐓 ▼`;
 
   const entryHHMM = formatBdHHMM(entryTimeSec);
-  const fibNote = best.indicators.fibGoldenZone ? ` · Fib ${best.indicators.fibRetracePct}%` : '';
-  const analysisNote = `${best.indicators.patternDetected} · ${best.indicators.marketStructure.replace(/_/g, ' ')} · ADX ${best.indicators.adx14.toFixed(0)} · RSI ${best.indicators.rsi14.toFixed(1)} · MTF ${best.indicators.mtfTrend} · ${best.indicators.srContext}${fibNote}`;
+  const analysisNote = formatCompactAnalysisNote(best, false);
   const mtgLabel = ch.allow_mtg ? '1-Step MTG' : 'Direct Only';
 
   return renderBotTemplate(
@@ -3009,7 +3034,7 @@ function buildChannelSignalCaption(
       entry_time: escapeHtml(entryHHMM),
       mtg: escapeHtml(mtgLabel),
       id: escapeHtml(signalId),
-      news: escapeHtml(best.indicators.fundamentalNote),
+      news: escapeHtml(formatCompactNewsNote(best.indicators.fundamentalNote)),
       analysis: escapeHtml(analysisNote),
     },
     map,
@@ -4353,8 +4378,8 @@ export async function testBotMessageTemplateInTelegram(
     entry_time: '21:15 UTC+6',
     mtg: '1-Step MTG',
     id: 'SIG-PREVIEW',
-    news: `${ce('news', '📰', map)} <b>𝐍𝐞𝐰𝐬 𝐃𝐢𝐫𝐞𝐜𝐭𝐢𝐨𝐧 :</b> <code>Bullish USD bias</code>`,
-    analysis: '54/60 Strategies (90%) · Bullish Engulfing · BOS · ADX 34 · RSI 58.2 · MTF BULLISH',
+    news: `${ce('news', '📰', map)} <b>𝐍𝐞𝐰𝐬 :</b> <code>Bullish USD bias</code>`,
+    analysis: '54/60 (90%) · Bullish Engulfing · ADX 34 · RSI 58 · MTF BULLISH',
     channel_title: 'VIP Signals Channel',
     tf: 'M1',
     pace: '1m',
