@@ -2044,8 +2044,8 @@ function computeBinarySniperStrategies75(params: {
   else if (lastUpperWickRatio >= 0.55 || lastLowerWickRatio >= 0.55) expiryCleanSig = 'CAUTION';
 
   const factors: StrategyFactor[] = [
-    { id: 'aroon14', name: '61. Aroon (14) Trend Dominance', signal: aroonSig, strength: Math.max(aroonUp, aroonDown), summary: `Up ${aroonUp} / Down ${aroonDown}` },
-    { id: 'vortex14', name: '62. Vortex Indicator (VI±14)', signal: vortexSig, strength: vortexSig === 'NEUTRAL' ? 50 : 84, summary: `VI+ ${viPlus.toFixed(2)} / VI- ${viMinus.toFixed(2)}` },
+    { id: 'aroon14_dominance', name: '61. Aroon (14) Trend Dominance', signal: aroonSig, strength: Math.max(aroonUp, aroonDown), summary: `Up ${aroonUp} / Down ${aroonDown}` },
+    { id: 'vortex14_sniper', name: '62. Vortex Indicator (VI±14)', signal: vortexSig, strength: vortexSig === 'NEUTRAL' ? 50 : 84, summary: `VI+ ${viPlus.toFixed(2)} / VI- ${viMinus.toFixed(2)}` },
     { id: 'elder_ray', name: '63. Elder-Ray Bull/Bear Power', signal: elderSig, strength: elderSig === 'NEUTRAL' ? 48 : 83, summary: `Bull ${bullPower.toFixed(precision)} · Bear ${bearPower.toFixed(precision)}` },
     { id: 'chande_kroll', name: '64. Chande Kroll Vol Stop', signal: ckSig, strength: ckSig === 'CAUTION' ? 32 : 82, summary: ckSig === 'CALL' ? 'Holding Above Vol Stop' : ckSig === 'PUT' ? 'Holding Below Vol Stop' : 'Inside Stop Band' },
     { id: 'hull_ma16', name: '65. Hull MA (16) Fast Turn', signal: hmaSig, strength: hmaSig === 'NEUTRAL' ? 46 : 87, summary: hmaSig === 'CALL' ? 'HMA Rising Below Price' : hmaSig === 'PUT' ? 'HMA Falling Above Price' : 'HMA Flat' },

@@ -20,7 +20,8 @@ async function verifySignalBatch(telegramId?: string): Promise<{
 
   const config = getScannerConfig();
   const nowSec = Math.floor(Date.now() / 1000);
-  const dueSignals = pending.filter((s) => nowSec >= s.expiry_candle_time + s.timeframe_sec);
+  // expiry_candle_time is the exact close timestamp of the entered candle (entry_candle_time + tfSec)
+  const dueSignals = pending.filter((s) => nowSec >= s.expiry_candle_time);
   if (dueSignals.length === 0) {
     return { verifiedCount: 0, results: [] };
   }
@@ -64,15 +65,15 @@ async function verifySignalBatch(telegramId?: string): Promise<{
       if (!candles || candles.length === 0) continue;
 
       for (const sig of sigList) {
-        const targetTime = sig.expiry_candle_time;
-        const expiryIdx = candles.findIndex((c) => c.time >= targetTime);
-        if (expiryIdx === -1) continue;
+        // Locate the actual entered candle (open time >= entry_candle_time)
+        const tradeIdx = candles.findIndex((c) => c.time >= sig.entry_candle_time);
+        if (tradeIdx === -1) continue;
 
-        const expiryCandle = candles[expiryIdx];
-        if (nowSec < expiryCandle.time + sig.timeframe_sec) continue;
+        const tradeCandle = candles[tradeIdx];
+        if (nowSec < tradeCandle.time + sig.timeframe_sec) continue;
 
-        const closePrice = expiryCandle.close;
-        const entryPrice = sig.reference_price;
+        const closePrice = tradeCandle.close;
+        const entryPrice = tradeCandle.open;
 
         let finalStatus: SignalStatus | null = null;
         let mtg1Used = 0;
@@ -86,13 +87,15 @@ async function verifySignalBatch(telegramId?: string): Promise<{
         ) {
           finalStatus = 'ACCURATE';
         } else if (isMtgEnabledForSignal(sig)) {
-          const mtgCandle = candles[expiryIdx + 1];
+          const mtgCandle = candles[tradeIdx + 1];
           if (!mtgCandle || nowSec < mtgCandle.time + sig.timeframe_sec) {
             continue;
           }
           mtg1Used = 1;
           mtg1Price = mtgCandle.close;
-          if (
+          if (mtgCandle.close === mtgCandle.open) {
+            finalStatus = 'DRAW';
+          } else if (
             (sig.direction === 'CALL' && mtgCandle.close > mtgCandle.open) ||
             (sig.direction === 'PUT' && mtgCandle.close < mtgCandle.open)
           ) {

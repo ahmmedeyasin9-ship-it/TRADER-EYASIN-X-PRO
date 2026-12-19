@@ -100,6 +100,17 @@ function formatBdDateTime(epochMs: number): string {
   return new Date(epochMs + BD_UTC_OFFSET_MS).toISOString().slice(0, 16).replace('T', ' ') + ' UTC+6';
 }
 
+function computeNextEntryCandleSec(latestCandleTimeSec: number, tfSec: number, nowSec: number): number {
+  const safeTf = Math.max(30, tfSec);
+  const fromCandle = latestCandleTimeSec > 0 ? latestCandleTimeSec + safeTf : 0;
+  const fromClock = Math.ceil((nowSec + 1) / safeTf) * safeTf;
+  let nextOpen = Math.max(fromCandle, fromClock);
+  if (nextOpen - nowSec <= 2) {
+    nextOpen += safeTf;
+  }
+  return nextOpen;
+}
+
 function getPlatformPublicOrigin(): string | null {
   const rawCandidates = [
     process.env.RENDER_EXTERNAL_URL?.trim(),
@@ -1694,8 +1705,8 @@ async function deliverQualifiedSignal(params: {
   await verifyLiveSignalWithGemini(best, mode, { geminiEnabled: user.gemini_enabled === 1 });
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const latestTime = best.freshness.latestCandleTime || nowSec;
-  const entryTime = mode === 'FUTURE' ? latestTime + tfSec : latestTime;
+  const latestTime = best.freshness.latestCandleTime || 0;
+  const entryTime = computeNextEntryCandleSec(latestTime, tfSec, nowSec);
   const prefix = mode === 'FUTURE' ? 'FUT' : mode === 'MANUAL' ? 'MAN' : 'SIG';
   const signalId = `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const svg = buildSignalScreenshot(best, signalId, entryTime);
@@ -2235,7 +2246,7 @@ async function sendTradeResultCard(
     candles,
     ema9,
     ema21,
-    targetCandleTime: sig.mtg_1_used === 1 ? sig.expiry_candle_time + sig.timeframe_sec : sig.expiry_candle_time,
+    targetCandleTime: sig.mtg_1_used === 1 ? sig.entry_candle_time + sig.timeframe_sec : sig.entry_candle_time,
     signalId: sig.id,
   });
 
@@ -2297,7 +2308,7 @@ async function handleCheckSingleSignal(chatId: number, user: UserRow, signalId: 
 
   const nowSec = Math.floor(Date.now() / 1000);
   const entryHHMM = formatBdHHMM(sig.entry_candle_time);
-  const secsLeft = Math.max(0, sig.expiry_candle_time + sig.timeframe_sec - nowSec);
+  const secsLeft = Math.max(0, sig.expiry_candle_time - nowSec);
   const waitText =
     lang === 'bn'
       ? `<blockquote>⏳ <b>${escapeHtml(sig.market_name)}</b> (<code>${sig.direction}</code> · <code>${entryHHMM}</code>)\nপ্রায় <code>${secsLeft}s</code> পর ক্যান্ডেল ক্লোজ হলে অটোমেটিক <b>WIN/LOSS</b> রেজাল্ট স্ক্রিনশট চলে আসবে।</blockquote>`
@@ -3094,7 +3105,7 @@ async function deliverChannelSignal(
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const entryTime = best.freshness.latestCandleTime || nowSec;
+  const entryTime = computeNextEntryCandleSec(best.freshness.latestCandleTime || 0, ch.tf_sec, nowSec);
   const signalId = `CH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const svg = buildSignalScreenshot(best, signalId, entryTime);
   const pngBuffer = renderScreenshotPng(svg);

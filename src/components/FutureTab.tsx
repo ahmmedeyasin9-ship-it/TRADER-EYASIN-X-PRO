@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   CheckSquare,
@@ -10,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, ApiError } from '../api';
+import { formatBdDate, getSyncedNowSec, syncServerTime } from '../time';
 import type {
   CheckListResponse,
   DailySignalQuota,
@@ -42,6 +43,12 @@ export function FutureTab({ quota, onSignalRecorded, onOpenPlans, onWinCelebrati
   const [listMeta, setListMeta] = useState<{ tfLabel: string; generatedAt: number } | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+  const [nowSec, setNowSec] = useState<number>(() => getSyncedNowSec());
+
+  useEffect(() => {
+    const t = setInterval(() => setNowSec(getSyncedNowSec()), 15000);
+    return () => clearInterval(t);
+  }, []);
 
   // Result Checker State
   const [pasteText, setPasteText] = useState<string>('');
@@ -69,6 +76,10 @@ export function FutureTab({ quota, onSignalRecorded, onOpenPlans, onWinCelebrati
       ]);
       clearTimeout(t);
 
+      if (res.serverTimeSec) {
+        syncServerTime(res.serverTimeSec);
+        setNowSec(getSyncedNowSec());
+      }
       if (res.status === 'NO_VALID_SIGNAL' || res.activeList.length === 0) {
         setGenError(res.reason || 'No markets met directional confluence right now.');
       } else {
@@ -312,29 +323,35 @@ export function FutureTab({ quota, onSignalRecorded, onOpenPlans, onWinCelebrati
               <div className="space-y-0.5">
                 <div className="text-xs font-bold tracking-wider text-slate-100 uppercase">ACTIVE LIST</div>
                 <div className="text-[11px] font-mono text-slate-400 tabular-nums">
-                  {listMeta?.tfLabel || '1M'} ·{' '}
-                  {new Date(listMeta?.generatedAt || Date.now()).toLocaleDateString()} · {activeList.length} signals
+                  {listMeta?.tfLabel || '1M'} · {formatBdDate(listMeta?.generatedAt || Date.now())} · {activeList.length}{' '}
+                  signals
                 </div>
               </div>
 
               <div className="divide-y divide-slate-800/80">
-                {activeList.map((item, i) => (
-                  <div
-                    key={`${item.symbol}-${i}`}
-                    className="py-2.5 flex items-center justify-between gap-3 text-xs font-mono tabular-nums"
-                  >
-                    <span className="font-semibold text-slate-100 min-w-[130px]">{item.displayPair}</span>
-                    <span className="text-slate-300 font-semibold">{item.entryTimeBd}</span>
-                    <span
-                      className={`font-bold ${
-                        item.direction === 'CALL' ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
+                {activeList.map((item, i) => {
+                  const diffMin = Math.round((item.entryTimeSec - nowSec) / 60);
+                  const etaLabel = diffMin > 0 ? `in ${diffMin}m` : diffMin === 0 ? 'now' : `${Math.abs(diffMin)}m ago`;
+                  return (
+                    <div
+                      key={`${item.symbol}-${i}`}
+                      className="py-2.5 flex items-center justify-between gap-3 text-xs font-mono tabular-nums"
                     >
-                      {item.direction}
-                    </span>
-                    <span className="text-slate-500 text-[11px] text-right">in {item.inMinutes}m</span>
-                  </div>
-                ))}
+                      <span className="font-semibold text-slate-100 min-w-[130px]">{item.displayPair}</span>
+                      <span className="text-slate-300 font-semibold">{item.entryTimeBd}</span>
+                      <span
+                        className={`font-bold ${
+                          item.direction === 'CALL' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {item.direction}
+                      </span>
+                      <span className={`text-[11px] text-right ${diffMin <= 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
+                        {etaLabel}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="grid grid-cols-2 gap-2 pt-1">

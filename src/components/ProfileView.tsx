@@ -1,5 +1,6 @@
 import { Calendar, Globe, Shield, User as UserIcon } from 'lucide-react';
 import type { AppLang, TranslationDict } from '../i18n';
+import { formatBdDate, formatBdDateTime } from '../time';
 import type { DailySignalQuota, SignalRecord, UserProfile, UserStats } from '../types';
 
 interface Props {
@@ -29,7 +30,7 @@ export function ProfileView({
   const initials = displayName.slice(0, 2).toUpperCase();
 
   const expiryText = user.membership_expires_at
-    ? new Date(user.membership_expires_at).toLocaleString()
+    ? formatBdDateTime(user.membership_expires_at)
     : 'No active expiry';
 
   const statusTone =
@@ -69,7 +70,7 @@ export function ProfileView({
               <div className="text-xs text-slate-500 flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5" />
                 <span>
-                  {t.profileJoined} {new Date(user.created_at).toLocaleDateString()}
+                  {t.profileJoined} {formatBdDate(user.created_at)}
                 </span>
               </div>
             </div>
@@ -246,7 +247,7 @@ export function ProfileView({
                     · {s.timeframe_label}
                   </div>
                   <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                    Score {s.score} · Payout {s.payout}% · {new Date(s.created_at).toLocaleString()}
+                    Score {s.score} · Payout {s.payout}% · {formatBdDateTime(s.created_at)}
                   </div>
                 </div>
                 <div className="font-mono text-[11px] text-slate-300 shrink-0">

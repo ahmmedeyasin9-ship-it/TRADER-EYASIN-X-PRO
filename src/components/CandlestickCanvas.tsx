@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CandlePoint } from '../types';
+import { formatBdHHMM, formatCountdownMMSS } from '../time';
 import { ChartScanOverlay } from './ChartScanOverlay';
 
 interface Props {
@@ -15,18 +16,6 @@ interface Props {
   analysing?: boolean;
   height?: number;
   direction?: 'CALL' | 'PUT' | 'NEUTRAL';
-}
-
-function formatBdTime(tsSec: number): string {
-  const d = new Date((tsSec + 6 * 3600) * 1000);
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
-}
-
-function formatCountdown(sec: number): string {
-  const safe = Math.max(0, Math.floor(sec));
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export function CandlestickCanvas({
@@ -124,7 +113,7 @@ export function CandlestickCanvas({
       ctx.moveTo(x, padTop);
       ctx.lineTo(x, height - padBottom);
       ctx.stroke();
-      ctx.fillText(formatBdTime(visible[i].time), Math.max(padLeft, x - 14), height - 6);
+      ctx.fillText(formatBdHHMM(visible[i].time), Math.max(padLeft, x - 14), height - 6);
     }
 
     // Subtle centered watermark
@@ -240,7 +229,7 @@ export function CandlestickCanvas({
 
       // Countdown timer pill left of axis
       if (remainingSec !== null) {
-        const timerStr = formatCountdown(remainingSec);
+        const timerStr = formatCountdownMMSS(remainingSec);
         ctx.save();
         ctx.fillStyle = '#0B1324';
         ctx.strokeStyle = '#334155';

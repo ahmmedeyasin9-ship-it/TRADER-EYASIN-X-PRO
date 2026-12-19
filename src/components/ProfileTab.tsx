@@ -21,6 +21,7 @@ import type {
   UserProfile,
   UserStats,
 } from '../types';
+import { formatBdDate, formatBdTime12 } from '../time';
 import { ScreenshotViewer } from './ScreenshotViewer';
 
 interface Props {
@@ -315,7 +316,7 @@ export function ProfileTab({
             </div>
             <div className="text-xs font-mono text-slate-300">
               Expires:{' '}
-              {user.membership_expires_at ? new Date(user.membership_expires_at).toLocaleDateString() : 'Active'}
+              {user.membership_expires_at ? formatBdDate(user.membership_expires_at) : 'Active'}
             </div>
           </div>
           <button
@@ -552,7 +553,7 @@ export function ProfileTab({
                     </span>
                   </div>
                   <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                    {sig.timeframe_label} · {sig.payout}% · {new Date(sig.created_at).toLocaleTimeString()}
+                    {sig.timeframe_label} · {sig.payout}% · {formatBdTime12(sig.created_at)} BD
                   </div>
                 </div>
                 <span

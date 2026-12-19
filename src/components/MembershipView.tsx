@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, ExternalLink, Send } from 'lucide-react';
 import { api } from '../api';
 import type { TranslationDict } from '../i18n';
+import { formatBdDateTime } from '../time';
 import type { PaymentRecord, UserProfile } from '../types';
 
 interface Props {
@@ -229,7 +230,7 @@ export function MembershipView({ user, payments, t, onPaymentSubmitted }: Props)
                   </div>
                   <div className="text-[11px] text-slate-500">
                     {p.reference_code ? `Ref: ${p.reference_code} · ` : ''}
-                    {new Date(p.created_at).toLocaleString()}
+                    {formatBdDateTime(p.created_at)}
                   </div>
                 </div>
                 <span

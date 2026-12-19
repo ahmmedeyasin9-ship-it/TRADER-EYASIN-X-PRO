@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Lock, MessageSquare, Radio, RefreshCw, RotateCcw, Search, Send, Settings, ShieldAlert, Sparkles, Trash2, UserCheck } from 'lucide-react';
 import { api, ApiError, getAdminToken, setAdminToken } from '../api';
 import type { TranslationDict } from '../i18n';
+import { formatBdDateTime, formatBdTime12 } from '../time';
 import type {
   AdminUserItem,
   BotEmojiSlotMeta,
@@ -429,7 +430,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                         {u.membership_status}
                       </span>{' '}
                       · Expiry:{' '}
-                      {u.membership_expires_at ? new Date(u.membership_expires_at).toLocaleString() : '—'}
+                      {u.membership_expires_at ? formatBdDateTime(u.membership_expires_at) : '—'}
                     </div>
                     <div className="text-[11px] font-mono text-slate-500 tabular-nums">
                       Signals: {u.stats.totalSignals} · Accurate: {u.stats.verifiedAccurate} · Accuracy:{' '}
@@ -582,7 +583,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                         </div>
                         <div className="text-[11px] font-mono text-slate-400 tabular-nums">
                           Signals Sent: {ch.signals_sent} · Last Signal:{' '}
-                          {ch.last_signal_at ? new Date(ch.last_signal_at).toLocaleTimeString() : 'Never'}
+                          {ch.last_signal_at ? `${formatBdTime12(ch.last_signal_at)} BD` : 'Never'}
                           {ch.last_symbol ? ` (${ch.last_symbol})` : ''}
                         </div>
                         {ch.last_error && (
@@ -833,7 +834,7 @@ export function AdminView({ t, onMembershipChanged }: Props) {
                     </div>
                     <div className="text-[11px] text-slate-400">
                       Status: {p.status} · Provider: {p.provider} · Ref: {p.reference_code || '—'} ·{' '}
-                      {new Date(p.created_at).toLocaleString()}
+                      {formatBdDateTime(p.created_at)}
                     </div>
                     {p.notes && <div className="text-[11px] font-sans text-slate-500">{p.notes}</div>}
                   </div>

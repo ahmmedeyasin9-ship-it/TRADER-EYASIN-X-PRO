@@ -20,6 +20,7 @@ import { ProfileTab } from './components/ProfileTab';
 import { RealChartTab } from './components/RealChartTab';
 import { WinMoneyCelebration, type WinCelebrationPayload } from './components/WinMoneyCelebration';
 import { TRANSLATIONS, type AppLang } from './i18n';
+import { getSyncedNowSec } from './time';
 import type {
   DailySignalQuota,
   PaymentRecord,
@@ -226,7 +227,7 @@ export default function App() {
     if (!hasPending) return;
 
     const timer = setInterval(() => {
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = getSyncedNowSec();
       const due = signals.some((s) => s.status === 'PENDING_VERIFICATION' && nowSec >= s.expiry_candle_time);
       if (!due) return;
       void api

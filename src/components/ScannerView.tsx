@@ -12,6 +12,7 @@ import {
 import { api, ApiError } from '../api';
 import type { AppLang, TranslationDict } from '../i18n';
 import type { DailySignalQuota, MarketDiagnostics, MarketInfo, PublicConfig, ScanResponse, UserProfile } from '../types';
+import { formatBdHHMMSS } from '../time';
 import { CandlestickCanvas } from './CandlestickCanvas';
 import { ScreenshotViewer } from './ScreenshotViewer';
 
@@ -415,10 +416,8 @@ export function ScannerView({
                   {selected.name}
                 </h2>
                 <div className="text-xs font-mono text-slate-400 tabular-nums">
-                  Symbol: {selected.symbol} · Timestamp:{' '}
-                  {new Date(
-                    (scanResult.signalRecord?.entry_candle_time || selected.freshness.latestCandleTime) * 1000,
-                  ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                  Symbol: {selected.symbol} · Entry Time:{' '}
+                  {formatBdHHMMSS(scanResult.signalRecord?.entry_candle_time || selected.freshness.latestCandleTime)} BD
                 </div>
               </div>
 
@@ -547,9 +546,9 @@ export function ScannerView({
                     </ul>
                     {selected.strategyMatrix && selected.strategyMatrix.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 max-h-72 overflow-y-auto pr-1">
-                        {selected.strategyMatrix.map((st) => (
+                        {selected.strategyMatrix.map((st, idx) => (
                           <div
-                            key={st.id}
+                            key={`${st.id}-${idx}`}
                             className="rounded-lg bg-[#0B1221] border border-slate-800/80 px-2.5 py-1.5 flex items-center justify-between gap-2"
                           >
                             <div className="min-w-0">

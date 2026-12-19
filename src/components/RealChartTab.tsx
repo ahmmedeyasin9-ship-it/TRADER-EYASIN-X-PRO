@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDownRight,
@@ -20,6 +20,14 @@ import type {
   MarketInfo,
   ScanResponse,
 } from '../types';
+import {
+  formatBdHHMM,
+  formatBdHHMMSS,
+  formatCountdownShort,
+  getSyncedNowMs,
+  getSyncedNowSec,
+  syncServerTime,
+} from '../time';
 import { CandlestickCanvas } from './CandlestickCanvas';
 
 interface Props {
@@ -35,18 +43,6 @@ const STEP_STATUS_LINES = [
   'Verifying Real HTF & OTC algo guards...',
   'Locking high-accuracy entry setup...',
 ];
-
-function formatBdHHMM(tsSec: number): string {
-  const d = new Date((tsSec + 6 * 3600) * 1000);
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
-}
-
-function formatCountdownShort(diffSec: number): string {
-  const s = Math.max(0, Math.floor(diffSec));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m}:${String(rem).padStart(2, '0')}`;
-}
 
 export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
   const [markets, setMarkets] = useState<MarketInfo[]>([]);
@@ -79,6 +75,11 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
   const [scanError, setScanError] = useState<string | null>(null);
   const [whyOpen, setWhyOpen] = useState<boolean>(true);
   const [entryCountdownSec, setEntryCountdownSec] = useState<number | null>(null);
+  const [bdClockSec, setBdClockSec] = useState<number>(() => getSyncedNowSec());
+  const candleEndSecRef = useRef<number | null>(null);
+  const entryTargetSecRef = useRef<number | null>(null);
+  const tfSecRef = useRef<number>(tfSec);
+  tfSecRef.current = tfSec;
 
   // Load market catalog initially
   useEffect(() => {
@@ -112,12 +113,29 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
     if (!silent) setChartLoading(true);
     try {
       const res = await api.getCandles(sym, tf, 65);
+      if (res.serverTimeSec) {
+        syncServerTime(res.serverTimeSec);
+      }
+      const syncedNowSec = getSyncedNowMs() / 1000;
+      const computedEndSec =
+        typeof res.candleEndSec === 'number' && res.candleEndSec > syncedNowSec - tf
+          ? res.candleEndSec
+          : syncedNowSec + Math.max(0, res.remainingSec);
+
+      // Update anchor only when candle actually rolled or drifted by >1.5s to prevent timer jitter
+      if (
+        candleEndSecRef.current === null ||
+        Math.abs(computedEndSec - candleEndSecRef.current) > 1.5
+      ) {
+        candleEndSecRef.current = computedEndSec;
+      }
+
       setCandles(res.candles);
       setEma9Series(res.ema9Series);
       setEma21Series(res.ema21Series);
       setPrecision(res.precision);
       setLivePrice(res.price);
-      setRemainingSec(res.remainingSec);
+      setRemainingSec(Math.max(0, Math.ceil((candleEndSecRef.current ?? computedEndSec) - getSyncedNowMs() / 1000)));
       setIsFresh(res.fresh);
       setSupportLevel(res.supportLevel);
       setResistanceLevel(res.resistanceLevel);
@@ -135,6 +153,7 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
   // Poll live candles every 4s for selected pair & timeframe
   useEffect(() => {
     if (!selectedSymbol) return;
+    candleEndSecRef.current = null;
     void loadLiveCandles(selectedSymbol, tfSec, false);
     const interval = setInterval(() => {
       void loadLiveCandles(selectedSymbol, tfSec, true);
@@ -142,12 +161,29 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
     return () => clearInterval(interval);
   }, [selectedSymbol, tfSec, loadLiveCandles]);
 
-  // 1-second candle & entry countdown tick
+  // Drift-free 1-second tick anchored strictly to synced server clock
   useEffect(() => {
-    const t = setInterval(() => {
-      setRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
-      setEntryCountdownSec((prev) => (prev !== null && prev > 0 ? prev - 1 : prev));
-    }, 1000);
+    const tick = () => {
+      const nowMs = getSyncedNowMs();
+      const nowFloatSec = nowMs / 1000;
+      const tf = tfSecRef.current;
+      setBdClockSec(Math.floor(nowFloatSec));
+
+      if (candleEndSecRef.current !== null) {
+        while (candleEndSecRef.current <= nowFloatSec) {
+          candleEndSecRef.current += tf;
+        }
+        setRemainingSec(Math.max(0, Math.ceil(candleEndSecRef.current - nowFloatSec)));
+      } else {
+        setRemainingSec(Math.max(0, tf - (Math.floor(nowFloatSec) % tf)));
+      }
+
+      if (entryTargetSecRef.current !== null) {
+        setEntryCountdownSec(Math.max(0, Math.ceil(entryTargetSecRef.current - nowFloatSec)));
+      }
+    };
+    tick();
+    const t = setInterval(tick, 500);
     return () => clearInterval(t);
   }, []);
 
@@ -167,6 +203,7 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
     setSelectedMarket(m);
     setScanResult(null);
     setScanError(null);
+    entryTargetSecRef.current = null;
     setEntryCountdownSec(null);
     setMarketModalOpen(false);
   };
@@ -202,6 +239,9 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
       clearTimeout(t2);
       clearTimeout(t3);
 
+      if (res.serverTimeSec) {
+        syncServerTime(res.serverTimeSec);
+      }
       setScanResult(res);
       if (res.candles && res.candles.length > 0) setCandles(res.candles);
       if (res.ema9Series) setEma9Series(res.ema9Series);
@@ -223,10 +263,13 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
         }
       }
       if (res.signalRecord) {
-        const nowSec = Math.floor(Date.now() / 1000);
-        const entrySec = res.signalRecord.entry_candle_time + tfSec;
-        setEntryCountdownSec(Math.max(0, entrySec - nowSec));
+        const entrySec = res.signalRecord.entry_candle_time;
+        entryTargetSecRef.current = entrySec;
+        setEntryCountdownSec(Math.max(0, Math.ceil(entrySec - getSyncedNowMs() / 1000)));
         onSignalRecorded();
+      } else if (res.entryCandleTime) {
+        entryTargetSecRef.current = res.entryCandleTime;
+        setEntryCountdownSec(Math.max(0, Math.ceil(res.entryCandleTime - getSyncedNowMs() / 1000)));
       }
     } catch (err) {
       clearTimeout(t1);
@@ -246,9 +289,13 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
     scanResult?.status === 'SIGNAL_FOUND' ? scanResult.selectedSignal : null;
 
   const entryTimeSec = scanResult?.signalRecord
-    ? scanResult.signalRecord.entry_candle_time + tfSec
-    : Math.ceil(Date.now() / 1000 / tfSec) * tfSec;
-  const closeTimeSec = entryTimeSec + tfSec;
+    ? scanResult.signalRecord.entry_candle_time
+    : scanResult?.entryCandleTime
+      ? scanResult.entryCandleTime
+      : Math.ceil((getSyncedNowSec() + 1) / tfSec) * tfSec;
+  const closeTimeSec = scanResult?.signalRecord
+    ? scanResult.signalRecord.expiry_candle_time
+    : entryTimeSec + tfSec;
 
   const strengthLabel = activeSignal
     ? activeSignal.score >= 85
@@ -307,14 +354,20 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
           </div>
 
           <div
-            className={`inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold ${
+            className={`inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold tabular-nums ${
               isFresh ? 'text-emerald-400' : 'text-amber-400'
             }`}
           >
             <span className={`w-1.5 h-1.5 rounded-full ${isFresh ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
             <span>{isFresh ? 'LIVE' : 'DELAYED'}</span>
+            <span className="text-slate-400 font-normal hidden sm:inline">{formatBdHHMMSS(bdClockSec)} BD</span>
           </div>
         </div>
+      </div>
+
+      <div className="sm:hidden flex items-center justify-between text-[10px] font-mono text-slate-400 px-0.5 tabular-nums">
+        <span>BD TIME (UTC+6): {formatBdHHMMSS(bdClockSec)}</span>
+        <span>Candle closes in {String(remainingSec).padStart(2, '0')}s</span>
       </div>
 
       {/* Live Candlestick Chart */}
@@ -609,9 +662,9 @@ export function RealChartTab({ quota, onSignalRecorded, onOpenPlans }: Props) {
                       )}
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-72 overflow-y-auto pr-1">
-                      {activeSignal.strategyMatrix.map((st) => (
+                      {activeSignal.strategyMatrix.map((st, idx) => (
                         <div
-                          key={st.id}
+                          key={`${st.id}-${idx}`}
                           className="rounded-lg bg-[#0A1120] border border-slate-800/70 px-2.5 py-1.5 flex items-start justify-between gap-2"
                         >
                           <div className="min-w-0">

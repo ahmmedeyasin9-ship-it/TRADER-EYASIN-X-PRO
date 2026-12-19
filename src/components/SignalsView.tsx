@@ -3,6 +3,7 @@ import { CheckCircle2, Clock, RefreshCw, X } from 'lucide-react';
 import { api } from '../api';
 import type { TranslationDict } from '../i18n';
 import type { SignalRecord, UserStats } from '../types';
+import { formatBdDateTime } from '../time';
 import { ScreenshotViewer } from './ScreenshotViewer';
 
 interface Props {
@@ -144,7 +145,7 @@ export function SignalsView({ signals, stats, t, onUpdated }: Props) {
                 </div>
                 <div className="text-xs text-slate-500 font-mono tabular-nums">
                   Ref {sig.reference_price.toFixed(sig.precision)} · Payout {sig.payout}% · Score {sig.score}/100 ·{' '}
-                  {new Date(sig.created_at).toLocaleString()}
+                  {formatBdDateTime(sig.created_at)}
                 </div>
               </div>
 

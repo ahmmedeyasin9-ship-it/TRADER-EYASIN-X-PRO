@@ -226,6 +226,7 @@ export interface ScanResponse {
   qualifiedCount?: number;
   higherTimeframeLabel?: string;
   entryCandleTime?: number;
+  serverTimeSec?: number;
   selectedSignal: MarketDiagnostics | null;
   screenshotSvg: string | null;
   candles?: CandlePoint[];
@@ -245,6 +246,8 @@ export interface LiveCandlesResponse {
   precision: number;
   price: number;
   remainingSec: number;
+  serverTimeSec?: number;
+  candleEndSec?: number;
   fresh: boolean;
   lagSeconds: number;
   candles: CandlePoint[];
@@ -348,6 +351,7 @@ export interface FutureBatchResponse {
   scannedCount?: number;
   timeframeLabel?: string;
   generatedAt?: number;
+  serverTimeSec?: number;
   gapMode?: 'TIGHT' | 'BALANCED' | 'WIDE';
   activeList: FutureBatchEntry[];
   quota?: DailySignalQuota;

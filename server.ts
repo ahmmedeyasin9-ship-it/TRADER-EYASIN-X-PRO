@@ -108,6 +108,17 @@ function sanitizeTimeframe(input: unknown): number {
   return 60;
 }
 
+function computeNextEntryCandleSec(latestCandleTimeSec: number, tfSec: number, nowSec: number): number {
+  const safeTf = Math.max(30, tfSec);
+  const fromCandle = latestCandleTimeSec > 0 ? latestCandleTimeSec + safeTf : 0;
+  const fromClock = Math.ceil((nowSec + 1) / safeTf) * safeTf;
+  let nextOpen = Math.max(fromCandle, fromClock);
+  if (nextOpen - nowSec <= 2) {
+    nextOpen += safeTf;
+  }
+  return nextOpen;
+}
+
 function handleApiError(res: express.Response, err: unknown): void {
   if (err instanceof NxeConfigError) {
     res.status(503).json({
@@ -386,13 +397,18 @@ async function createServer() {
 
       const latest = analysis.candles[analysis.candles.length - 1];
       const nowSec = Math.floor(Date.now() / 1000);
-      const serverSec = typeof candleResp.server_time === 'number' ? candleResp.server_time : nowSec;
+      const rawServerSec =
+        typeof candleResp.server_time === 'number' && Number.isFinite(candleResp.server_time)
+          ? candleResp.server_time
+          : nowSec;
+      const serverSec = Math.abs(rawServerSec - nowSec) <= 300 ? Math.floor(rawServerSec) : nowSec;
       const remainingSec =
-        typeof candleResp.remaining_sec === 'number'
-          ? Math.max(0, Math.round(candleResp.remaining_sec))
-          : latest
-            ? Math.max(0, latest.time + tfSec - serverSec)
+        typeof candleResp.remaining_sec === 'number' && Number.isFinite(candleResp.remaining_sec)
+          ? Math.max(0, Math.min(tfSec, Math.round(candleResp.remaining_sec)))
+          : latest && serverSec >= latest.time && serverSec < latest.time + tfSec
+            ? Math.max(0, Math.round(latest.time + tfSec - serverSec))
             : tfSec - (serverSec % tfSec);
+      const candleEndSec = serverSec + remainingSec;
 
       res.json({
         ok: true,
@@ -402,6 +418,8 @@ async function createServer() {
         precision: candleResp.precision,
         price: candleResp.price || latest?.close || 0,
         remainingSec,
+        serverTimeSec: serverSec,
+        candleEndSec,
         fresh: analysis.freshness.fresh,
         lagSeconds: analysis.freshness.lagSeconds,
         candles: analysis.candles,
@@ -609,9 +627,9 @@ async function createServer() {
       }
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const latestTime = selectedBest.freshness.latestCandleTime || nowSec;
+      const entryTime = computeNextEntryCandleSec(selectedBest.freshness.latestCandleTime || 0, tfSec, nowSec);
       const signalId = `SIG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const screenshotSvg = buildSignalScreenshot(selectedBest, signalId, nowSec);
+      const screenshotSvg = buildSignalScreenshot(selectedBest, signalId, entryTime);
 
       let signalRecord = null;
       if (recordTopSignal) {
@@ -638,8 +656,8 @@ async function createServer() {
             completeness: selectedBest.completeness,
           }),
           screenshot_svg: screenshotSvg,
-          entry_candle_time: latestTime,
-          expiry_candle_time: latestTime + tfSec,
+          entry_candle_time: entryTime,
+          expiry_candle_time: entryTime + tfSec,
           status: 'PENDING_VERIFICATION',
           created_at: Date.now(),
         });
@@ -651,6 +669,8 @@ async function createServer() {
         status: 'SIGNAL_FOUND',
         scannedCount: analyses.length,
         qualifiedCount: qualifiedList.length,
+        entryCandleTime: entryTime,
+        serverTimeSec: nowSec,
         selectedSignal: serializeDiagnostics(selectedBest),
         screenshotSvg,
         candles: selectedBest.candles,
@@ -703,13 +723,15 @@ async function createServer() {
       });
 
       const nowSec = Math.floor(Date.now() / 1000);
+      const entryTime = computeNextEntryCandleSec(analysis.freshness.latestCandleTime || 0, tfSec, nowSec);
       const signalId = `MAN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const screenshotSvg = analysis.direction !== 'NEUTRAL' ? buildSignalScreenshot(analysis, signalId, nowSec) : null;
+      const screenshotSvg = analysis.direction !== 'NEUTRAL' ? buildSignalScreenshot(analysis, signalId, entryTime) : null;
 
       if (!analysis.qualified || analysis.direction === 'NEUTRAL') {
         res.json({
           ok: true,
           status: 'NO_VALID_SIGNAL',
+          serverTimeSec: nowSec,
           selectedSignal: serializeDiagnostics(analysis),
           screenshotSvg,
           candles: analysis.candles,
@@ -724,7 +746,9 @@ async function createServer() {
       const manualUser = getUserByTelegramId(userId);
       await verifyLiveSignalWithGemini(analysis, 'MANUAL', { geminiEnabled: manualUser?.gemini_enabled === 1 });
 
-      const latestTime = analysis.freshness.latestCandleTime || nowSec;
+      const finalNowSec = Math.floor(Date.now() / 1000);
+      const finalEntryTime = computeNextEntryCandleSec(analysis.freshness.latestCandleTime || 0, tfSec, finalNowSec);
+      const finalScreenshotSvg = buildSignalScreenshot(analysis, signalId, finalEntryTime);
       let signalRecord = null;
       if (recordSignal) {
         signalRecord = insertSignal({
@@ -749,9 +773,9 @@ async function createServer() {
             freshness: analysis.freshness,
             completeness: analysis.completeness,
           }),
-          screenshot_svg: screenshotSvg || '',
-          entry_candle_time: latestTime,
-          expiry_candle_time: latestTime + tfSec,
+          screenshot_svg: finalScreenshotSvg,
+          entry_candle_time: finalEntryTime,
+          expiry_candle_time: finalEntryTime + tfSec,
           status: 'PENDING_VERIFICATION',
           created_at: Date.now(),
         });
@@ -761,8 +785,10 @@ async function createServer() {
       res.json({
         ok: true,
         status: 'SIGNAL_FOUND',
+        entryCandleTime: finalEntryTime,
+        serverTimeSec: finalNowSec,
         selectedSignal: serializeDiagnostics(analysis),
-        screenshotSvg,
+        screenshotSvg: finalScreenshotSvg,
         candles: analysis.candles,
         ema9Series: analysis.ema9Series,
         ema21Series: analysis.ema21Series,
@@ -869,7 +895,7 @@ async function createServer() {
       await verifyLiveSignalWithGemini(best, 'FUTURE', { geminiEnabled: futureUser?.gemini_enabled === 1 });
 
       const nowSec = Math.floor(Date.now() / 1000);
-      const nextCandleEntry = (best.freshness.latestCandleTime || nowSec) + tfSec;
+      const nextCandleEntry = computeNextEntryCandleSec(best.freshness.latestCandleTime || 0, tfSec, nowSec);
       const signalId = `FUT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
       const screenshotSvg = buildSignalScreenshot(best, signalId, nextCandleEntry);
 
@@ -912,6 +938,7 @@ async function createServer() {
         scannedCount: analyses.length,
         higherTimeframeLabel: formatTimeframeLabel(higherTf),
         entryCandleTime: nextCandleEntry,
+        serverTimeSec: nowSec,
         selectedSignal: serializeDiagnostics(best),
         screenshotSvg,
         candles: best.candles,
@@ -1080,6 +1107,7 @@ async function createServer() {
         scannedCount: analyses.length,
         timeframeLabel: formatTimeframeLabel(tfSec).toUpperCase(),
         generatedAt: Date.now(),
+        serverTimeSec: nowSec,
         gapMode,
         activeList,
         quota: userAfter ? getUserDailyQuota(userAfter) : undefined,
